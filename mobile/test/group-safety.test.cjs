@@ -16,7 +16,7 @@ test('four total devices fill the host, pending requests reserve spaces and expi
   assert.equal(groupCapacity(links, 'c', now + 10001).memberConnection, undefined);
 });
 
-test('Map and Nearby share range filtering and never retain a 10 km marker', async () => {
+test('Map and Nearby retain distant and last-known positions without claiming stale distance is live', async () => {
   const { visibleGroupDevices } = await import('../src/services/locationFormat.ts');
   const now = Date.now(), timestamp = new Date(now).toISOString();
   const self = { deviceId: 'host', latitude: 0, longitude: 0, accuracy: 10, timestamp };
@@ -24,14 +24,30 @@ test('Map and Nearby share range filtering and never retain a 10 km marker', asy
     location: { type: 'Point', coordinates: [0, meters / 6371000 * 180 / Math.PI] }, status: 'online',
     sharingEnabled: true, accuracy: 10, locationUpdatedAt: timestamp, rangeState: 'within-range', rangeMeters, ...extra });
   const peers = [peer('near', 500), peer('outside-one-km', 1500), peer('inside-two-km', 1500, 2000), peer('far', 10000, 2000)];
-  assert.deepEqual(visibleGroupDevices(peers, self, true, now).map((item) => item.deviceId), ['near', 'inside-two-km']);
-  assert.deepEqual(visibleGroupDevices(peers, { ...self, latitude: 0.2 }, true, now), [], 'Moving this device must remove old in-range markers immediately');
-  assert.deepEqual(visibleGroupDevices(peers, null, true, now), []);
-  assert.deepEqual(visibleGroupDevices(peers, self, false, now), []);
-  assert.deepEqual(visibleGroupDevices(peers, { ...self, accuracy: null }, true, now), []);
-  for (const extra of [{ status: 'offline' }, { sharingEnabled: false }, { location: null }, { rangeState: 'out-of-range' },
-    { rangeState: 'unavailable' }, { accuracy: 150 }, { accuracy: -1 }, { accuracy: null },
+  const shown = visibleGroupDevices(peers, self, true, now);
+  assert.equal(shown.length, 4);
+  assert.equal(shown.find((peer) => peer.deviceId === 'far').rangeState, 'out-of-range');
+  assert.equal(shown.find((peer) => peer.deviceId === 'inside-two-km').rangeState, 'within-range');
+  assert.ok(visibleGroupDevices(peers, { ...self, latitude: 0.2 }, true, now).every((peer) => peer.rangeState === 'out-of-range'));
+  for (const extra of [{ status: 'offline' }, { accuracy: 150 }, { accuracy: -1 }, { accuracy: null },
     { locationUpdatedAt: new Date(now - 90001).toISOString() }, { locationUpdatedAt: new Date(now + 1).toISOString() }]) {
-    assert.deepEqual(visibleGroupDevices([peer('hidden', 100, 1000, extra)], self, true, now), [], JSON.stringify(extra));
+    const [shown] = visibleGroupDevices([peer('known', 100, 1000, extra)], self, true, now);
+    assert.ok(shown.location); assert.equal(shown.distance, null); assert.equal(shown.rangeState, 'unavailable');
   }
+  for (const own of [null, { ...self, accuracy: null }, { ...self, timestamp: 'invalid' }]) {
+    const shown = visibleGroupDevices(peers, own, true, now);
+    assert.equal(shown.length, 4); assert.ok(shown.every((peer) => peer.distance === null));
+  }
+  assert.ok(visibleGroupDevices(peers, self, false, now).every((peer) => peer.stale && peer.distance === null));
+  for (const extra of [{ sharingEnabled: false }, { location: null }, { location: { coordinates: [0, 91] } }]) {
+    assert.deepEqual(visibleGroupDevices([peer('hidden', 100, 1000, extra)], self, true, now), []);
+  }
+});
+
+test('notification taps only navigate within the signed-in device session', async () => {
+  const { pushTarget } = await import('../src/services/pushTarget.ts');
+  assert.equal(pushTarget({ deviceId: 'own', kind: 'chat-message' }, 'own'), '/chat');
+  assert.equal(pushTarget({ deviceId: 'own', kind: 'connection-request' }, 'own'), '/requests');
+  assert.equal(pushTarget({ deviceId: 'own', kind: 'out-of-range', url: 'https://untrusted.test' }, 'own'), '/notifications');
+  assert.equal(pushTarget({ deviceId: 'old-account', kind: 'chat-message' }, 'own'), null);
 });

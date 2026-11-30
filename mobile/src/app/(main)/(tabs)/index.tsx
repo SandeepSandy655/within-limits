@@ -8,6 +8,7 @@ import { AppIcon, decorativeSvgProps } from '@/components/AppIcon';
 import { Button, ErrorNotice, Page, StatusPill, colors, ui } from '@/components/ui';
 import { locationFreshness } from '@/services/locationFormat';
 import { useNow } from '@/hooks/use-now';
+import TrailSos from '@/components/TrailSos';
 
 export default function HomeScreen() {
   const device = useDevice(); const auth = useAuth(); const now = useNow(device);
@@ -18,9 +19,10 @@ export default function HomeScreen() {
   const firstName = auth.user?.displayName?.split(' ')[0] || auth.user?.email?.split('@')[0] || 'explorer';
   const live = device.sharing && locationFreshness(device.location?.timestamp, now, device.online) === 'Live location';
   const sharingEnabled = device.sharing && device.locationAvailable === true;
-  async function toggleSharing() { if (lock.current) return; lock.current = true; setBusy(true); setError(''); try { if (sharingEnabled) await device.toggleSharing(); else await device.enableSharing(); } catch (e) { setError(e instanceof Error ? e.message : 'Unable to change location sharing.'); } finally { lock.current = false; setBusy(false); } }
+  async function enableSharing() { if (lock.current) return; lock.current = true; setBusy(true); setError(''); try { await device.enableSharing(); } catch (e) { setError(e instanceof Error ? e.message : 'Unable to change location sharing.'); } finally { lock.current = false; setBusy(false); } }
   return <Page>
     <View style={ui.between}><View style={{ flex: 1, gap: 3 }}><Text style={ui.subtitle}>Good to see you,</Text><Text numberOfLines={1} style={[ui.title, { fontSize: 27, lineHeight: 34 }]}>{firstName} <Text style={{ color: colors.green }}>↗</Text></Text></View><StatusPill active={device.online} label={device.online ? 'Connected' : 'Connecting'} /></View>
+    <TrailSos />
     <Pressable accessibilityRole="button" accessibilityLabel="Connect to each other" onPress={() => router.navigate(outgoing ? '/connect' : '/invite')} style={styles.hero}>
       <View style={styles.art} pointerEvents="none"><Svg width="170" height="210" viewBox="0 0 170 210" {...decorativeSvgProps}><Circle cx="108" cy="92" r="75" stroke="#365B65" strokeWidth="1" fill="none" /><Circle cx="108" cy="92" r="47" stroke="#365B65" strokeWidth="1" fill="none" /><Path d="M18 191C30 156 97 187 108 132S46 111 61 62s73 4 93-55" stroke="#91D8BA" strokeWidth="3" strokeDasharray="5 8" fill="none" /><Circle cx="62" cy="62" r="13" fill="#FFAA88" /><Circle cx="62" cy="62" r="4" fill="#172B3A" /><Circle cx="107" cy="132" r="17" fill="#DDF49B" /><Circle cx="107" cy="132" r="5" fill="#172B3A" /></Svg></View>
       <Text style={[ui.label, { color: colors.lime }]}>LITTLE GROUP. BIG PLANS.</Text><Text style={styles.heroTitle}>Stay close.{"\n"}Go further.</Text>
@@ -36,8 +38,8 @@ export default function HomeScreen() {
     {!device.profile && !device.loading ? <Button title="Retry device setup" icon="refresh" onPress={device.retry} /> : <View style={ui.card}>
       <View style={ui.between}><View style={ui.row}><View style={[ui.avatar, { backgroundColor: live ? colors.mint : colors.bg }]}><AppIcon name="location" color={live ? colors.green : colors.muted} /></View><View><Text style={[ui.heading, { fontSize: 17 }]}>Location sharing</Text><Text style={ui.small}>{!device.sharing ? 'You’re in control' : !device.online ? 'Waiting for connection' : device.locationError ? 'GPS needs attention' : live ? 'Sharing with your group' : 'Finding your position'}</Text></View></View><View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: live ? colors.green : colors.coral }} /></View>
       <ErrorNotice message={device.locationError} />
-      <Button title={sharingEnabled ? 'Pause sharing' : 'Turn on location sharing'} icon={sharingEnabled ? 'pause' : 'location'} secondary={sharingEnabled} disabled={!device.profile} busy={busy || device.locationRequestPending} onPress={() => void toggleSharing()} />
-      <Text style={[ui.small, { textAlign: 'center' }]}>Shared with approved connections while the app is open.</Text>
+      {!sharingEnabled && <Button title="Turn on location sharing" icon="location" disabled={!device.profile} busy={busy || device.locationRequestPending} onPress={() => void enableSharing()} />}
+      <Text style={[ui.small, { textAlign: 'center' }]}>Sharing stays on while you are in the group. Keep the app open for live GPS; leave the group to end access.</Text>
     </View>}
     {incoming.length > 0 && <Pressable accessibilityRole="button" onPress={() => router.navigate('/requests')} style={[ui.notice, ui.row]}><AppIcon name="bell" color={colors.green} /><View style={{ flex: 1 }}><Text style={[ui.body, { fontWeight: '800' }]}>{incoming.length} request{incoming.length === 1 ? '' : 's'} waiting</Text><Text style={ui.small}>Someone wants to join your adventure.</Text></View><AppIcon name="arrow" size={18} color={colors.green} /></Pressable>}
   </Page>;

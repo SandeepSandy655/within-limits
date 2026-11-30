@@ -1,7 +1,7 @@
 // Presence summaries require current evidence for every active member.
 export const proximityLabels = {
   near: "In range", far: "Out of range", lost: "Signal lost", offline: "No current report",
-  waiting: "Waiting for phone", unseen: "Waiting for board", unlinked: "No board linked",
+  waiting: "Waiting for reference signal", unseen: "Waiting for board", unlinked: "No board linked",
   awaiting: "Waiting for new report", revoked: "Board disabled",
 };
 
@@ -12,7 +12,8 @@ export function groupProximity(group, monitors = [], now = Date.now()) {
     let status = "unlinked";
     if (monitor) {
       const fresh = monitor.online && Number.isFinite(Date.parse(monitor.observedAt)) && Number.isFinite(Date.parse(monitor.receivedAt))
-        && now - Date.parse(monitor.observedAt) <= 30_000 && now - Date.parse(monitor.receivedAt) <= 30_000;
+        && now - Date.parse(monitor.observedAt) >= 0 && now - Date.parse(monitor.observedAt) <= 30_000
+        && now - Date.parse(monitor.receivedAt) >= 0 && now - Date.parse(monitor.receivedAt) <= 30_000;
       status = monitor.revokedAt ? "revoked" : !monitor.assignmentFresh ? "awaiting" : !fresh ? "offline" : monitor.status;
       if (!(status in proximityLabels)) status = "awaiting";
     }

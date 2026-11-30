@@ -52,7 +52,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
-      - run: npm run build:vercel
+      - run: npm run build:render
         env:
           VITE_API_BASE_URL: https://ci-backend.example.com
   mobile:

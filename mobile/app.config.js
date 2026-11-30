@@ -41,6 +41,7 @@ module.exports = ({ config }) => {
     "expo-secure-store",
     "expo-image",
     "expo-web-browser",
+    ["expo-notifications", { defaultChannel: "group-updates", color: "#225C45" }],
     ["expo-build-properties", { android: { usesCleartextTraffic: backend.cleartext } }],
     ...(process.env.GOOGLE_IOS_URL_SCHEME ? [["@react-native-google-signin/google-signin", { iosUrlScheme: process.env.GOOGLE_IOS_URL_SCHEME }]] : ["@react-native-google-signin/google-signin"]),
     ["expo-camera", {
@@ -52,6 +53,10 @@ module.exports = ({ config }) => {
     ["expo-location", {
       locationWhenInUsePermission:
         "Allow Within Limits to show your location on the shared map and share it with connected devices.",
+      locationAlwaysAndWhenInUsePermission: "Allow Within Limits to share your GPS with your connected group during a trip, including while the screen is locked.",
+      isIosBackgroundLocationEnabled: true,
+      isAndroidBackgroundLocationEnabled: true,
+      isAndroidForegroundServiceEnabled: true,
     }],
   ],
   });

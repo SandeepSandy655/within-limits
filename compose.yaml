@@ -31,7 +31,10 @@ services:
       FIREBASE_WEB_APP_ID: ${FIREBASE_WEB_APP_ID:-}
       FIREBASE_SERVICE_ACCOUNT_JSON_BASE64: ${FIREBASE_SERVICE_ACCOUNT_JSON_BASE64:-}
       REQUIRE_EMAIL_VERIFICATION: ${REQUIRE_EMAIL_VERIFICATION:-true}
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
+    volumes:
+      - ./backend/models:/app/models:ro
     ports:
       - "5000:5000"
     depends_on:

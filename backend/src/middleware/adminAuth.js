@@ -3,7 +3,7 @@ const { getFirebaseAdminAuth } = require("../config/firebaseAdmin");
 async function requireAdmin(req, res, next) {
   const match = /^Bearer\s+(.+)$/i.exec(req.get("authorization") || "");
   if (!match) {
-    return res.status(401).json({ success: false, message: "Sign in with an admin account to continue." });
+    return res.status(401).json({ success: false, message: "Log in with an admin account to continue." });
   }
 
   try {
@@ -23,7 +23,7 @@ async function requireAdmin(req, res, next) {
     return res.status(isTokenError ? 401 : 503).json({
       success: false,
       message: isTokenError
-        ? "Your sign-in has expired or is invalid. Please sign in again."
+        ? "Your session has expired or is invalid. Please log in again."
         : "Admin authentication is unavailable. Check Firebase Admin credentials on the backend.",
     });
   }

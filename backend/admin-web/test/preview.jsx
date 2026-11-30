@@ -15,6 +15,11 @@ const fixture = { success: true, generatedAt: now, staleAfterSeconds: 300,
       members: [{ id: "member-b", name: "Riya", status: "stale", checkpointId: cpIds[0], lastSeen: new Date(Date.now() - 600_000).toISOString() }, { id: "member-c", name: "Dev", status: "waiting", checkpointId: null, lastSeen: null }], visits: [{ checkpointId: cpIds[0], seen: 1 }] },
   ] };
 const params = new URLSearchParams(location.search);
+const demoSos = { id: "sample-sos", leaderName: "Asha", groupName: "Morning explorers", routeName: "Garden trail", createdAt: now };
+fixture.sosAlerts = params.has("sos") ? [demoSos] : [];
+window.__sendTrailSos = () => { fixture.sosAlerts = [demoSos]; window.dispatchEvent(new Event("fixture-sos")); };
+const learning = { success: true, models: ["ble-proximity","early-separation","checkpoint-arrival"].map(kind => ({ kind, state: "needs-training", scopes: [], sampleCount: 0 })), recordings: [], gps: { samples: 0, walks: 0 } };
+window.__recordingCalls = [];
 const completedSample = { id:"history-a",name:"Completed college group",routeId,routeName:"College route",region:"Campus",memberCount:2,completedAt:now,startedAt:now };
 fixture.routes[0].completedGroups = 1;
 const proximity = params.get("proximity");
@@ -27,12 +32,53 @@ if (proximity) {
     outOfRangeSince: index === 1 && ["short", "alert"].includes(proximity) ? new Date(Date.now() - (proximity === "alert" ? 130000 : 45000)).toISOString() : null,
   })));
 }
+if (params.has("recordings")) {
+  fixture.proximityMonitors = [{ id: "fixture-board", routeId, groupId: "group-a", memberId: "member-0", name: "Test BLE board", status: "near", online: true, assignmentFresh: true, observedAt: now, receivedAt: now,
+    blePrediction: { state: "near", confidence: 0.93, predictedAt: now, expiresAt: new Date(Date.now() + 15000).toISOString() } }];
+  fixture.groups[0].members[0].arrivalPrediction = { state: "ready", source: "recorded-trips", nextCheckpoint: "Library walk", predictedAt: now, expiresAt: new Date(Date.now() + 120000).toISOString(), lowerSeconds: 120, upperSeconds: 180 };
+}
 if (params.has("empty")) { fixture.routes = []; fixture.groups = []; }
 const originalFetch = window.fetch.bind(window);
 window.fetch = async (url, options = {}) => {
-  if (!String(url).startsWith("/api/admin")) return originalFetch(url, options);
+  const apiUrl = new URL(String(url), location.origin);
+  if (!apiUrl.pathname.startsWith("/api/admin")) return originalFetch(url, options);
+  url = `${apiUrl.pathname}${apiUrl.search}`;
   const response = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   if (params.has("error")) return response({ success: false, message: "Test connection failure." }, 503);
+  if (apiUrl.pathname === "/api/admin/sos/inbox") {
+    const cursor = () => fixture.sosAlerts.length ? "open" : "empty";
+    if (apiUrl.searchParams.get("cursor") === cursor()) {
+      await new Promise(resolve => {
+        const done = () => { clearTimeout(timer); window.removeEventListener("fixture-sos", done); options.signal?.removeEventListener("abort", done); resolve(); };
+        const timer = setTimeout(done, 25000);
+        window.addEventListener("fixture-sos", done);
+        options.signal?.addEventListener("abort", done, { once: true });
+        if (options.signal?.aborted) done();
+      });
+    }
+    return response({ success: true, alerts: fixture.sosAlerts, cursor: cursor() });
+  }
+  if (options.method === "POST" && url === "/api/admin/sos/sample-sos/acknowledge") {
+    fixture.sosAlerts = []; window.dispatchEvent(new Event("fixture-sos")); return response({ success: true });
+  }
+  if (options.method === "PUT" && url === "/api/admin/groups/group-a/leader") {
+    fixture.groups[0].leaderEmail = JSON.parse(options.body).email; return response({ success: true });
+  }
+  if (String(url).startsWith("/api/admin/learning")) {
+    if (options.method === "POST") {
+      const body = options.body ? JSON.parse(options.body) : null;
+      window.__recordingCalls.push({ url: String(url), body });
+      if (String(url).endsWith("/stop")) {
+        const record = learning.recordings.find(item => item.id === String(url).split("/").at(-2));
+        record.endedAt = new Date().toISOString();
+        return response({ success: true, recording: record });
+      }
+      const record = { ...body, id: crypto.randomUUID(), startedAt: new Date().toISOString(), endedAt: null, reportCount: 0, tripCount: 0 };
+      learning.recordings.unshift(record);
+      return response({ success: true, recording: record });
+    }
+    return response(learning);
+  }
   if (options.method === 'PATCH' && String(url).startsWith('/api/admin/members/')) {
     const member = fixture.groups.flatMap(group => group.members).find(item => item.id === String(url).split('/').at(-1));
     if (!member) return response({ success: false, message: 'Assignment not found.' }, 404);

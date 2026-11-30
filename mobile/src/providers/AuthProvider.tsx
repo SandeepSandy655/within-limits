@@ -3,6 +3,11 @@ import { onIdTokenChanged, reload, signOut, type User } from 'firebase/auth';
 import { AppState } from 'react-native';
 import { authError, getFirebaseAuth, initializeFirebaseAuth, isEmailVerificationRequired } from '../services/firebaseAuth';
 import { signOutGoogle } from '../services/googleSignIn';
+import { stopPushNotificationsForLogout } from '../services/pushNotifications';
+import { getDeviceProfile } from '../services/deviceStorage';
+import { setLocationSharing } from '../services/deviceService';
+import { stopLiveLocation } from '../services/locationService';
+import { stopBackgroundLocation } from '../services/backgroundLocation';
 
 const AuthContext = createContext<{
   user: User | null; verified: boolean; verificationRequired: boolean; canAccessApp: boolean; loading: boolean; error: string;
@@ -57,7 +62,19 @@ export function AuthProvider({ children }: PropsWithChildren) {
     return () => { listener.remove(); clearInterval(timer); };
   }, [verificationRequired, user, verified, checkVerification]);
 
-  async function logout() { try { await signOutGoogle(); } finally { await signOut(getFirebaseAuth()); } }
+  async function logout() {
+    await stopBackgroundLocation();
+    await stopPushNotificationsForLogout();
+    stopLiveLocation();
+    try {
+      if (canAccessApp) {
+        const profile = await getDeviceProfile();
+        await setLocationSharing(profile.deviceId, false);
+      }
+    } finally {
+      try { await signOutGoogle(); } finally { await signOut(getFirebaseAuth()); }
+    }
+  }
   const canAccessApp = !!user && (!verificationRequired || verified);
   return <AuthContext.Provider value={{ user, verified, verificationRequired, canAccessApp, loading, error, retry: () => { setLoading(true); setError(''); setAttempt((n) => n + 1); }, checkVerification, logout }}>{children}</AuthContext.Provider>;
 }

@@ -15,6 +15,6 @@ export default function Sidebar({ views, active, user, onChoose, onClose, onSign
     <div className="drawer-profile"><span className="group-avatar">{(user.displayName || "Admin").slice(0,1)}</span><div><strong>{user.displayName || "Administrator"}</strong><small>Within Limits workspace</small></div></div>
     <p className="eyebrow">WORKSPACE</p>
     <nav aria-label="Workspace navigation">{views.map(view => <a key={view.id} href={`#${view.id}`} aria-current={active === view.id ? "page" : undefined} onClick={event => { event.preventDefault(); onChoose(view.id); }}><span aria-hidden="true">{icons[view.id]}</span>{view.label}<span className="row-arrow" aria-hidden="true">›</span></a>)}</nav>
-    <div className="drawer-footer"><p>Route completion keeps your records safe in History.</p><button className="quiet-button" onClick={onSignOut}>Sign out</button></div>
+    <div className="drawer-footer"><p>Route completion keeps your records safe in History.</p><button className="quiet-button" onClick={onSignOut}>Log out</button></div>
   </dialog>;
 }

@@ -8,7 +8,7 @@ function endpoint(handler) {
     }
   };
 }
-const getOverview = endpoint(async (req, res) => { res.set("Cache-Control", "no-store"); res.json(await tracking.getOverview(req.adminUser)); });
+const getOverview = endpoint(async (req, res) => { res.set("Cache-Control", "no-store"); res.json(await tracking.getOverview(req.adminUser, req.query.includeSos !== "false")); });
 const createRoute = endpoint(async (req, res) => res.status(201).json({ success: true, id: await tracking.saveRoute(req.body, null, req.adminUser) }));
 const updateRoute = endpoint(async (req, res) => res.json({ success: true, id: await tracking.saveRoute(req.body, req.params.routeId, req.adminUser) }));
 const createGroup = endpoint(async (req, res) => res.status(201).json({ success: true, id: await tracking.createGroup(req.body, req.adminUser) }));

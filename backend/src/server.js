@@ -14,11 +14,13 @@ const chatRoutes = require("./routes/chatRoutes");
 const adminRoutes = require("./routes/adminRoutes");
 const trackingRoutes = require("./routes/trackingRoutes");
 const proximityRoutes = require("./routes/proximityRoutes");
+const learningRoutes = require("./routes/learningRoutes");
 const { getFirebaseClientConfig } = require("./controllers/authController");
 const socketHandler = require("./sockets/socketHandler");
 const { setIo } = require("./sockets/connectedDevices");
 const requestLog = require("./middleware/requestLog");
 const { corsOrigin } = require("./config/corsPolicy");
+const { startPushWorker, stopPushWorker } = require('./services/pushService');
 
 const app = express();
 const server = http.createServer(app);
@@ -40,7 +42,8 @@ app.get("/", (_req, res) => {
 
 app.get("/health", (_req, res) => {
   pool.query("SELECT 1")
-    .then(() => res.json({ success: true, database: "connected", apiVersion: 2, capabilities: ["group-chat"] }))
+    .then(() => res.json({ success: true, database: "connected", apiVersion: 4,
+      capabilities: ["group-chat", "group-radius-1-5km", "push-notifications", "background-gps", "early-separation", "ble-proximity-classification", "checkpoint-arrival-prediction", "trail-sos"] }))
     .catch(() => res.status(503).json({ success: false, database: "disconnected" }));
 });
 
@@ -53,6 +56,7 @@ app.use("/admin", express.static(path.join(__dirname, "../public/admin"), {
   },
 }));
 app.use("/api/admin", adminRoutes);
+app.use("/api/admin/learning", learningRoutes);
 app.use("/api/tracking", trackingRoutes);
 app.use("/api/proximity", proximityRoutes);
 app.use("/api/devices", deviceRoutes);
@@ -95,12 +99,14 @@ async function startServer() {
       resolve();
     });
   });
+  startPushWorker();
 }
 
 async function stopServer(signal = "shutdown") {
   console.log(`[server] ${signal}; closing connections`);
   await new Promise((resolve) => io.close(resolve));
   await socketHandler.drain();
+  await stopPushWorker();
   await closeDatabase();
 }
 

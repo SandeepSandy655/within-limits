@@ -1,6 +1,6 @@
 const { randomBytes } = require("node:crypto");
-const { pool } = require("../config/database");
-const { requireConnectionRange } = require("./mobileRange");
+const { pool, withTransaction } = require("../config/database");
+const { requireConnectionRange, requireNearbyJoin, JOIN_DISTANCE_METERS } = require("./mobileRange");
 const { withConnectionActivity } = require("./notificationService");
 
 const MAX_GROUP_DEVICES = 4;
@@ -79,7 +79,36 @@ async function assertCanLink(client, requesterId, receiverId, excludeConnectionI
   }
 }
 
-async function sendConnectionRequest(requesterId, receiverId) {
+async function joinContext(client, requesterId, receiverId, expectedCode) {
+  const result = await client.query(`SELECT device_id AS "deviceId", group_range_meters AS "groupRangeMeters",
+    connection_code AS "connectionCode", location, location_updated_at AS "locationUpdatedAt",
+    location_accuracy AS accuracy, sharing_enabled AS "sharingEnabled", status
+    FROM devices WHERE device_id = ANY($1::text[])`, [[requesterId, receiverId]]);
+  const host = result.rows.find((row) => row.deviceId === receiverId);
+  const member = result.rows.find((row) => row.deviceId === requesterId);
+  if (!host || !member) throw new Error("Both devices must be registered before joining.");
+  if (expectedCode && host.connectionCode !== expectedCode) throw new Error("This invitation changed. Ask the host for their current code.");
+  requireConnectionRange(host.groupRangeMeters);
+  requireNearbyJoin(host, member);
+  return host;
+}
+
+async function configureGroupRange(deviceId, rangeMeters) {
+  const id = requireDeviceId(deviceId);
+  requireConnectionRange(rangeMeters);
+  return withTransaction(async (client) => {
+    await lockDevices(client, [id]);
+    await expirePending(client, [id]);
+    const member = await client.query("SELECT 1 FROM connections WHERE requester_id=$1 AND status = ANY($2::text[])", [id, ACTIVE_STATUSES]);
+    if (member.rowCount) throw new Error("Only the host can set the group radius.");
+    await client.query("UPDATE devices SET group_range_meters=$2 WHERE device_id=$1", [id, rangeMeters]);
+    await client.query(`UPDATE connections SET range_meters=$2,separation_prediction=NULL,early_risk_streak=0,early_warning_active=FALSE
+      WHERE receiver_id=$1 AND status = ANY($3::text[]) AND range_meters<>$2`, [id, rangeMeters, ACTIVE_STATUSES]);
+    return rangeMeters;
+  });
+}
+
+async function sendConnectionRequest(requesterId, receiverId, expectedCode) {
   const requester = requireDeviceId(requesterId, "requesterId");
   const receiver = requireDeviceId(receiverId, "receiverId");
   if (requester === receiver) throw new Error("A device cannot connect to itself");
@@ -110,21 +139,23 @@ async function sendConnectionRequest(requesterId, receiverId) {
       if (existing.status === "blocked") throw new Error("This connection is blocked");
 
       await assertCanLink(client, requester, receiver, existing._id);
+      const host = await joinContext(client, requester, receiver, expectedCode);
       const updated = await client.query(
         `UPDATE connections SET requester_id = $2, receiver_id = $3,
                 status = 'pending', created_at = NOW(), accepted_at = NULL,
-                range_meters = 1000, out_of_range_since = NULL
+                range_meters = $4, out_of_range_since = NULL
          WHERE id = $1 RETURNING ${CONNECTION_SELECT}`,
-        [existing._id, requester, receiver]
+        [existing._id, requester, receiver, host.groupRangeMeters]
       );
       return updated.rows[0];
     }
 
     await assertCanLink(client, requester, receiver);
+    const host = await joinContext(client, requester, receiver, expectedCode);
     const inserted = await client.query(
-      `INSERT INTO connections (id, requester_id, receiver_id, status)
-       VALUES ($1, $2, $3, 'pending') RETURNING ${CONNECTION_SELECT}`,
-      [randomBytes(12).toString("hex"), requester, receiver]
+      `INSERT INTO connections (id, requester_id, receiver_id, status, range_meters)
+       VALUES ($1, $2, $3, 'pending', $4) RETURNING ${CONNECTION_SELECT}`,
+      [randomBytes(12).toString("hex"), requester, receiver, host.groupRangeMeters]
     );
     return inserted.rows[0];
   });
@@ -140,10 +171,10 @@ async function sendConnectionRequestByCode(requesterId, connectionCode) {
   );
   const receiver = receiverResult.rows[0];
   if (!receiver) throw new Error("No device found with this connection code");
-  return sendConnectionRequest(requester, receiver.deviceId);
+  return sendConnectionRequest(requester, receiver.deviceId, code);
 }
 
-async function decideConnection(connectionId, deviceId, status, rangeMeters) {
+async function decideConnection(connectionId, deviceId, status) {
   if (!connectionId) throw new Error("connectionId is required");
   const actor = requireDeviceId(deviceId);
 
@@ -168,10 +199,12 @@ async function decideConnection(connectionId, deviceId, status, rangeMeters) {
     if (connection.status !== "pending") throw new Error(`Connection request is already ${connection.status}`);
     if (new Date(connection.expiresAt).getTime() <= Date.now()) throw new Error("This request expired. Ask the member to join again.");
 
+    let rangeMeters = connection.rangeMeters;
     if (status === "accepted") {
-      requireConnectionRange(rangeMeters);
       await expirePending(client, [connection.requesterId, connection.receiverId]);
       await assertCanLink(client, connection.requesterId, connection.receiverId, connection._id);
+      const host = await joinContext(client, connection.requesterId, connection.receiverId);
+      rangeMeters = host.groupRangeMeters;
     }
 
     const updated = await client.query(
@@ -185,8 +218,8 @@ async function decideConnection(connectionId, deviceId, status, rangeMeters) {
   });
 }
 
-function acceptConnection(connectionId, deviceId, rangeMeters) {
-  return decideConnection(connectionId, deviceId, "accepted", rangeMeters);
+function acceptConnection(connectionId, deviceId) {
+  return decideConnection(connectionId, deviceId, "accepted");
 }
 
 function rejectConnection(connectionId, deviceId) {
@@ -275,7 +308,9 @@ async function previewHost(connectionCode, requesterId) {
   const links = await getDeviceConnections(host.deviceId);
   const active = links.filter((link) => ACTIVE_STATUSES.includes(link.status));
   if (active.some((link) => link.requesterId === host.deviceId)) throw new Error("This device is a member of another group and cannot host.");
-  return { ...host, occupied: active.length + 1, available: Math.max(0, MAX_LINKED_DEVICES_PER_HOST - active.length), maxDevices: MAX_GROUP_DEVICES };
+  const context = await joinContext(pool, requesterId, host.deviceId);
+  return { ...host, groupRangeMeters: context.groupRangeMeters, joinDistanceMeters: JOIN_DISTANCE_METERS,
+    occupied: active.length + 1, available: Math.max(0, MAX_LINKED_DEVICES_PER_HOST - active.length), maxDevices: MAX_GROUP_DEVICES };
 }
 
 async function cancelConnection(connectionId, deviceId) {
@@ -291,6 +326,7 @@ async function cancelConnection(connectionId, deviceId) {
 }
 
 module.exports = {
+  configureGroupRange,
   MAX_GROUP_DEVICES,
   PENDING_TTL_MINUTES,
   normalizeCode,

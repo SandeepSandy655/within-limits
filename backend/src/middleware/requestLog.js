@@ -12,6 +12,8 @@ function requestLog(req, res, next) {
     finished = true;
     const durationMs = Math.round(performance.now() - started);
     if (req.path === '/health' && res.statusCode < 400 && !aborted) return;
+    // The SOS inbox deliberately holds successful requests until an incident or timeout.
+    if (requestPath === '/api/admin/sos/inbox' && res.statusCode < 400) return;
     console.log(JSON.stringify({ time: new Date().toISOString(), event: 'http_request',
       requestId: req.requestId, method: req.method, path: requestPath,
       status: aborted ? 499 : res.statusCode, durationMs,

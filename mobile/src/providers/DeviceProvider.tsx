@@ -1,23 +1,29 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type PropsWithChildren } from 'react';
 import { Alert, AppState, Vibration } from 'react-native';
+import { router } from 'expo-router';
 import { useAuth } from './AuthProvider';
 import { type DeviceProfile, getDeviceProfile, saveDeviceProfile } from '../services/deviceStorage';
 import { getRegisteredDevice, registerDevice, setLocationSharing } from '../services/deviceService';
 import { type Connection, type Device, getAllConnections, getConnectedDevices } from '../services/connectionService';
 import { connectSocket, disconnectSocket, getSocket } from '../services/socketService';
-import { type DeviceLocation, type LocationAccessOptions, locationAccessAvailable, requestLocationAccess, startLiveLocation, stopLiveLocation } from '../services/locationService';
+import { type DeviceLocation, type LocationAccessOptions, locationAccessAvailable, requestLocationAccess, startLiveLocation, stopLiveLocation, uploadCurrentLocation } from '../services/locationService';
 import { getNotifications, markNotificationsRead, type GroupNotification } from '../services/notificationService';
 import { getChatSummary, type ChatSummary } from '../services/chatService';
+import { startPushNotifications } from '../services/pushNotifications';
+import { requestBackgroundLocationAccess, stopBackgroundLocation, subscribeBackgroundLocations, syncBackgroundLocation } from '../services/backgroundLocation';
+import type { BackgroundStatus } from '../services/backgroundLocationPolicy';
 
 interface DeviceState {
   profile: DeviceProfile | null; devices: Device[]; connections: Connection[]; loading: boolean;
   online: boolean; sharing: boolean; location: DeviceLocation | null; locationError: string; error: string;
   connectionsReady: boolean; locationAvailable: boolean | null; locationRequestPending: boolean;
   notifications: GroupNotification[]; unreadCount: number; notificationError: string;
+  pushStatus: string;
+  backgroundGps: BackgroundStatus; enableBackgroundGps: () => Promise<void>; disableBackgroundGps: () => Promise<void>;
   chat: ChatSummary; chatError: string; chatRevision: number; refreshChat: () => Promise<void>;
   refreshNotifications: () => Promise<void>; markRead: (ids: string[]) => Promise<void>; enableSharing: (options?: LocationAccessOptions) => Promise<void>;
   requestMapLocation: () => Promise<void>;
-  refresh: () => Promise<void>; retry: () => void; rename: (name: string) => Promise<void>; toggleSharing: () => Promise<void>;
+  refresh: () => Promise<void>; retry: () => void; rename: (name: string) => Promise<void>; prepareNearbyJoin: () => Promise<void>;
 }
 const DeviceContext = createContext<DeviceState | null>(null);
 export function DeviceProvider({ children }: PropsWithChildren) {
@@ -31,12 +37,15 @@ export function DeviceProvider({ children }: PropsWithChildren) {
   const [notifications, setNotifications] = useState<GroupNotification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notificationError, setNotificationError] = useState('');
+  const [pushStatus, setPushStatus] = useState('Setting up push notifications…');
+  const [backgroundGps, setBackgroundGps] = useState<BackgroundStatus>({ state: 'off', message: 'Background GPS starts after joining a group and allowing location access.' });
   const [chat, setChat] = useState<ChatSummary>({ group: null, unreadCount: 0 });
   const [chatError, setChatError] = useState('');
   const [chatRevision, setChatRevision] = useState(0);
   const chatRequest = useRef(0);
   const notificationRevision = useRef(0);
   const notificationIds = useRef(new Set<string>());
+  const shownAlerts = useRef(new Set<string>());
   const deviceRevision = useRef(0);
   const peerUpdates = useRef(new Map<string, { revision: number; patch: Partial<Device> }>());
   const [loading, setLoading] = useState(true);
@@ -90,7 +99,7 @@ export function DeviceProvider({ children }: PropsWithChildren) {
           if (update.revision <= revision) peerUpdates.current.delete(id);
         }
         setConnectionsReady(true); setError('');
-        const updated = { ...profileRef.current, connectionCode: registered.connectionCode };
+        const updated = { ...profileRef.current, connectionCode: registered.connectionCode, groupRangeMeters: registered.groupRangeMeters };
         profileRef.current = updated; setProfile(updated);
       }
     } catch (e) { if (profileRef.current?.deviceId === current.deviceId) setError(e instanceof Error ? e.message : 'Could not refresh your group.'); }
@@ -146,10 +155,17 @@ export function DeviceProvider({ children }: PropsWithChildren) {
     return operation;
   }, [refresh]);
   const requestMapLocation = useCallback(() => {
-    // A declined OS request leaves the preference unset. A deliberate pause stays off.
-    if (profileRef.current?.sharingEnabled === false) return Promise.resolve();
     return enableSharing();
   }, [enableSharing]);
+  const prepareNearbyJoin = useCallback(async () => {
+    const current = profileRef.current;
+    if (!current || !getSocket()?.connected) throw new Error('Connect to the server and keep both apps open to join nearby.');
+    await enableSharing();
+    const fix = await uploadCurrentLocation(current.deviceId);
+    if (profileRef.current?.deviceId !== current.deviceId) return;
+    setLocation(fix);
+    await refresh();
+  }, [enableSharing, refresh]);
   useEffect(() => {
     let active = true;
     if (!uid || !canAccessApp) return;
@@ -159,9 +175,9 @@ export function DeviceProvider({ children }: PropsWithChildren) {
       if (!active) return;
       const registered = await registerDevice(local);
       if (!active) return;
-      const updated = { ...local, connectionCode: registered.connectionCode, deviceName: registered.deviceName };
+      const updated = { ...local, connectionCode: registered.connectionCode, deviceName: registered.deviceName, groupRangeMeters: registered.groupRangeMeters, sharingEnabled: true };
       await saveDeviceProfile(updated);
-      // Available OS access enables sharing by default; an explicit local pause is retained.
+      // OS location access controls availability; the app has no separate pause switch.
       const available = await checkLocationAccess();
       await setLocationSharing(updated.deviceId, updated.sharingEnabled !== false && available);
       if (!active) return;
@@ -174,11 +190,11 @@ export function DeviceProvider({ children }: PropsWithChildren) {
       socket.on('disconnect', () => setOnline(false));
       socket.on('connect_error', () => { setOnline(false); setError('Live connection unavailable. Reconnecting…'); });
       socket.on('device-error', (data: { message?: string }) => setLocationError(data.message || 'Unable to share your location.'));
-      socket.on('device-location', (fix: DeviceLocation & Pick<Device, 'rangeState' | 'rangeMeters' | 'distanceMeters'>) => {
+      socket.on('device-location', (fix: DeviceLocation & Pick<Device, 'rangeState' | 'rangeMeters' | 'distanceMeters' | 'status' | 'backgroundTracking' | 'separationPrediction'>) => {
         const patch: Partial<Device> = {
           location: { type: 'Point', coordinates: [fix.longitude, fix.latitude] }, locationUpdatedAt: fix.timestamp,
-          accuracy: fix.accuracy, status: 'online', sharingEnabled: true, rangeState: fix.rangeState,
-          rangeMeters: fix.rangeMeters, distanceMeters: fix.distanceMeters };
+          accuracy: fix.accuracy, status: fix.status || 'online', sharingEnabled: true, rangeState: fix.rangeState,
+          rangeMeters: fix.rangeMeters, distanceMeters: fix.distanceMeters, backgroundTracking: fix.backgroundTracking, separationPrediction: fix.separationPrediction };
         peerUpdates.current.set(fix.deviceId, { revision: ++deviceRevision.current, patch });
         setDevices((current) => current.map((peer) => peer.deviceId === fix.deviceId ? { ...peer, ...patch } : peer));
       });
@@ -187,20 +203,24 @@ export function DeviceProvider({ children }: PropsWithChildren) {
         peerUpdates.current.set(data.deviceId, { revision: ++deviceRevision.current, patch });
         setDevices((current) => current.map((peer) => peer.deviceId === data.deviceId ? { ...peer, ...patch } : peer));
       });
-      for (const event of ['connection-request', 'connection-accepted', 'connection-rejected', 'connection-disconnected', 'connection-range-changed', 'device-status', 'sharing-changed']) socket.on(event, () => { void refresh(); void refreshChat(); });
+      for (const event of ['connection-request', 'connection-accepted', 'connection-rejected', 'connection-disconnected', 'connection-range-changed', 'separation-prediction', 'device-status', 'sharing-changed']) socket.on(event, () => { void refresh(); void refreshChat(); });
       socket.on('chat-message', () => { if (active) { setChatRevision((revision) => revision + 1); void refreshChat(); } });
       socket.on('notification', ({ notification }: { notification: GroupNotification }) => {
         if (!active || notification.deviceId !== updated.deviceId || notificationIds.current.has(notification.id)) return;
         notificationIds.current.add(notification.id); notificationRevision.current++;
         setNotifications((current) => [notification, ...current].slice(0, 100));
         if (!notification.readAt) setUnreadCount((count) => count + 1);
-        if (['out-of-range', 'host-searching', 'member-searching'].includes(notification.kind)) Alert.alert(notification.title, notification.body);
+        if (['out-of-range', 'early-separation', 'host-searching', 'member-searching'].includes(notification.kind) && AppState.currentState === 'active') {
+          shownAlerts.current.add(notification.id);
+          if (shownAlerts.current.size > 100) shownAlerts.current.delete(shownAlerts.current.values().next().value!);
+          Alert.alert(notification.title, notification.body);
+        }
       });
       socket.on('device-buzzer', () => Vibration.vibrate([0, 350, 150, 350]));
       await Promise.all([refresh(), refreshNotifications(), refreshChat()]);
     })().catch((e) => { if (active) setError(e instanceof Error ? e.message : 'Could not register this device.'); }).finally(() => { if (active) setLoading(false); });
     const timer = setInterval(() => { if (AppState.currentState !== 'background') { void refresh(); void refreshNotifications(); void refreshChat(); void checkLocationAccess().catch(() => undefined); } }, 10_000);
-    return () => { active = false; setupGeneration.current = generation + 1; profileRef.current = null; sharingOperation.current = null; clearInterval(timer); stopLiveLocation(); disconnectSocket(); };
+    return () => { active = false; setupGeneration.current = generation + 1; profileRef.current = null; sharingOperation.current = null; clearInterval(timer); stopLiveLocation(); void stopBackgroundLocation().catch(() => undefined); disconnectSocket(); };
   }, [uid, canAccessApp, attempt, refresh, refreshNotifications, refreshChat, checkLocationAccess]);
   useEffect(() => {
     const listener = AppState.addEventListener('change', (state) => {
@@ -210,6 +230,49 @@ export function DeviceProvider({ children }: PropsWithChildren) {
     return () => listener.remove();
   }, [refresh, refreshNotifications, refreshChat, checkLocationAccess]);
   const activeDeviceId = profile?.deviceId;
+  const hasGroup = connections.some(connection => connection.status === 'accepted');
+  useEffect(() => subscribeBackgroundLocations(({ ownerId, location: fix }) => {
+    if (profileRef.current?.ownerId === ownerId && profileRef.current.deviceId === fix.deviceId) {
+      setLocation(current => !current || Date.parse(fix.timestamp) >= Date.parse(current.timestamp) ? fix : current);
+      setLocationError('');
+      if (profileRef.current.backgroundGpsEnabled) setBackgroundGps({ state: 'active', message: 'GPS sharing continues while the screen is locked. Open the app daily to keep your trip session active.' });
+    }
+  }), []);
+  useEffect(() => {
+    if (!activeDeviceId || !connectionsReady || !foreground) return;
+    let active = true;
+    const current = profileRef.current!;
+    void syncBackgroundLocation({ ...current, sharingEnabled: sharing && locationAvailable === true }, hasGroup)
+      .then(status => { if (active) setBackgroundGps(status); })
+      .catch(error => { if (active) setBackgroundGps({ state: 'error', message: error instanceof Error ? error.message : 'Could not start background GPS.' }); });
+    return () => { active = false; };
+  }, [activeDeviceId, profile?.backgroundGpsEnabled, connectionsReady, foreground, hasGroup, sharing, locationAvailable]);
+  async function enableBackgroundGps() {
+    if (!profileRef.current || !hasGroup) throw new Error('Join a group before enabling background GPS.');
+    await enableSharing();
+    await requestBackgroundLocationAccess();
+    const current = profileRef.current;
+    if (!current || current.ownerId !== uid) return;
+    const updated = { ...current, backgroundGpsEnabled: true };
+    await saveDeviceProfile(updated); profileRef.current = updated; setProfile(updated);
+    setBackgroundGps(await syncBackgroundLocation(updated, true));
+  }
+  async function disableBackgroundGps() {
+    await stopBackgroundLocation();
+    if (!profileRef.current) return;
+    const updated = { ...profileRef.current, backgroundGpsEnabled: false };
+    await saveDeviceProfile(updated); profileRef.current = updated; setProfile(updated);
+    setBackgroundGps({ state: 'off', message: 'Foreground GPS sharing remains active while the app is open.' });
+  }
+  useEffect(() => {
+    if (!activeDeviceId) return;
+    return startPushNotifications(activeDeviceId, {
+      onStatus: setPushStatus,
+      onReceive: () => { void refreshNotifications(); void refreshChat(); void refresh(); setChatRevision((revision) => revision + 1); },
+      onOpen: (path) => router.navigate(path),
+      alreadyShown: (id) => shownAlerts.current.has(id),
+    });
+  }, [activeDeviceId, refresh, refreshNotifications, refreshChat]);
   useEffect(() => {
     if (loading || !activeDeviceId || initialLocationDevice.current === activeDeviceId) return;
     initialLocationDevice.current = activeDeviceId;
@@ -219,33 +282,16 @@ export function DeviceProvider({ children }: PropsWithChildren) {
   }, [activeDeviceId, loading, sharing, locationAvailable, enableSharing]);
   useEffect(() => {
     let active = true;
-    if (activeDeviceId && sharing && locationAvailable && foreground && online) {
-      void startLiveLocation(activeDeviceId, (fix) => { if (active) { setLocation(fix); setLocationError(''); } }, (message) => { if (active) setLocationError(message); }).catch((e) => { if (active) setLocationError(e instanceof Error ? e.message : 'GPS unavailable.'); });
+    if (activeDeviceId && sharing && locationAvailable && foreground && online && backgroundGps.state !== 'active') {
+      void startLiveLocation(activeDeviceId, (fix) => { if (active) { setLocation(current => !current || Date.parse(fix.timestamp) >= Date.parse(current.timestamp) ? fix : current); setLocationError(''); } }, (message) => { if (active) setLocationError(message); }).catch((e) => { if (active) setLocationError(e instanceof Error ? e.message : 'GPS unavailable.'); });
     } else stopLiveLocation();
     return () => { active = false; stopLiveLocation(); };
-  }, [activeDeviceId, sharing, locationAvailable, foreground, online]);
+  }, [activeDeviceId, sharing, locationAvailable, foreground, online, backgroundGps.state]);
   useEffect(() => {
     if (!activeDeviceId || !online || locationAvailable === null) return;
     void setLocationSharing(activeDeviceId, sharing && locationAvailable).catch(() => setLocationError('Could not sync location sharing. Please try again.'));
   }, [activeDeviceId, online, sharing, locationAvailable]);
 
-  async function toggleSharing() {
-    if (!profile) return;
-    if (!sharing) return enableSharing();
-    // Finish any concurrent enable before persisting a deliberate pause.
-    await sharingOperation.current?.catch(() => undefined);
-    if (profileRef.current?.deviceId !== profile.deviceId) return;
-    const next = !sharing;
-    if (!next) {
-      stopLiveLocation(); setSharing(false); setLocation(null);
-      const paused = { ...profile, sharingEnabled: false };
-      profileRef.current = paused; setProfile(paused); await saveDeviceProfile(paused);
-    }
-    await setLocationSharing(profile.deviceId, next);
-    const updated = { ...profile, sharingEnabled: next };
-    await saveDeviceProfile(updated); profileRef.current = updated; setProfile(updated);
-    setSharing(next); setLocationError(''); await refresh();
-  }
   async function rename(name: string) {
     if (!profile) return;
     if (!name.trim()) throw new Error('Enter a device name.');
@@ -255,7 +301,7 @@ export function DeviceProvider({ children }: PropsWithChildren) {
   }
   return <DeviceContext.Provider value={{ profile, devices, connections, connectionsReady, loading, online, sharing,
     location, locationAvailable, locationRequestPending, locationError, error, notifications, unreadCount, notificationError, refreshNotifications, markRead,
-    chat, chatError, chatRevision, refreshChat,
-    refresh, retry: () => { setLoading(true); setConnectionsReady(false); setError(''); setOnline(false); setProfile(null); setLocation(null); setLocationRequestPending(false); setAttempt((n) => n + 1); }, rename, toggleSharing, enableSharing, requestMapLocation }}>{children}</DeviceContext.Provider>;
+    chat, chatError, chatRevision, refreshChat, pushStatus, backgroundGps, enableBackgroundGps, disableBackgroundGps,
+    refresh, retry: () => { setLoading(true); setConnectionsReady(false); setError(''); setOnline(false); setProfile(null); setLocation(null); setLocationRequestPending(false); setAttempt((n) => n + 1); }, rename, prepareNearbyJoin, enableSharing, requestMapLocation }}>{children}</DeviceContext.Provider>;
 }
 export function useDevice() { const state = useContext(DeviceContext); if (!state) throw new Error('Device provider is missing.'); return state; }

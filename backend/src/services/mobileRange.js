@@ -1,10 +1,13 @@
-const CONNECTION_RANGES_METERS = [1000, 2000];
+const GROUP_RADIUS_MIN_METERS = 1000;
+const GROUP_RADIUS_MAX_METERS = 5000;
 const LOCATION_MAX_AGE_MS = 90_000;
 const LOCATION_MAX_ACCURACY_METERS = 100;
+const JOIN_DISTANCE_METERS = 100;
+const JOIN_MAX_AGE_MS = 30_000;
 
 function requireConnectionRange(value) {
-  if (!CONNECTION_RANGES_METERS.includes(value)) {
-    throw new Error("Choose a connection range of 1 km or 2 km before approving.");
+  if (!Number.isInteger(value) || value < GROUP_RADIUS_MIN_METERS || value > GROUP_RADIUS_MAX_METERS) {
+    throw new Error("Choose a group radius between 1 km and 5 km before sharing an invitation.");
   }
   return value;
 }
@@ -14,7 +17,7 @@ function freshPoint(device, now) {
   if (!Array.isArray(coordinates) || coordinates.length !== 2) return null;
   const [longitude, latitude] = coordinates;
   const age = device.locationUpdatedAt ? now - new Date(device.locationUpdatedAt).getTime() : NaN;
-  if (device.sharingEnabled !== true || device.status !== "online"
+  if (device.sharingEnabled !== true || (device.status !== "online" && device.backgroundTracking !== true)
     || !Number.isFinite(longitude) || Math.abs(longitude) > 180
     || !Number.isFinite(latitude) || Math.abs(latitude) > 90
     || !Number.isFinite(age) || age < 0 || age > LOCATION_MAX_AGE_MS
@@ -39,4 +42,19 @@ function assessConnectionRange(first, second, rangeMeters, now = Date.now()) {
   return { rangeState: distance > range ? "out-of-range" : "within-range", distanceMeters: distance, rangeMeters: range };
 }
 
-module.exports = { CONNECTION_RANGES_METERS, requireConnectionRange, assessConnectionRange, distanceMeters };
+function requireNearbyJoin(host, member, now = Date.now()) {
+  const start = freshPoint(host, now), end = freshPoint(member, now);
+  if (!start || !end || [host, member].some((device) => device.status !== "online" ||
+    now - new Date(device.locationUpdatedAt).getTime() > JOIN_MAX_AGE_MS || device.accuracy > 50)) {
+    throw new Error("Both phones need live GPS with accuracy within 50 m. Keep both apps open nearby and try again.");
+  }
+  const distance = distanceMeters(start, end);
+  // Include uncertainty so a coarse GPS fix cannot establish a nearby join.
+  if (distance + host.accuracy + member.accuracy > JOIN_DISTANCE_METERS) {
+    throw new Error(`Move within ${JOIN_DISTANCE_METERS} m of your host to join. Stay together until the host approves.`);
+  }
+  return distance;
+}
+
+module.exports = { GROUP_RADIUS_MIN_METERS, GROUP_RADIUS_MAX_METERS, requireConnectionRange, assessConnectionRange, distanceMeters,
+  freshPoint, requireNearbyJoin, JOIN_DISTANCE_METERS };

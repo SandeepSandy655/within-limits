@@ -23,22 +23,91 @@ test('verified mobile groups: ownership, capacity races, expiry, sockets and pri
     appServer = require('../src/server');
     await new Promise((resolve) => appServer.server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${appServer.server.address().port}`;
+    await t.test('health advertises the radius API deployed with this server', async () => {
+      const health = await (await fetch(`${base}/health`)).json();
+      assert.equal(health.apiVersion, 4);
+      assert.ok(health.capabilities.includes('group-radius-1-5km'));
+      assert.ok(['push-notifications','background-gps','early-separation','ble-proximity-classification','checkpoint-arrival-prediction'].every(capability => health.capabilities.includes(capability)));
+    });
     const call = (path, body, uid = 'host') => fetch(`${base}/api${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', ...(uid ? { Authorization: `Bearer fixture:${uid}` } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     const service = require('../src/services/connectionService');
     const devices = {};
     await t.test('registration requires verification and ignores forged owner IDs', async () => {
       assert.equal((await call('/devices/register', { deviceId: 'd' }, null)).status, 401);
       assert.equal((await call('/devices/register', { deviceId: 'd' }, 'unverified')).status, 403);
-      for (const id of ['host', 'a', 'b', 'c', 'd', 'e', 'other', 'lonely', 'spare']) {
+      for (const id of ['host', 'a', 'b', 'c', 'd', 'e', 'other', 'lonely', 'spare', 'near-host', 'near-member']) {
         const response = await call('/devices/register', { deviceId: id, deviceName: `Phone ${id}`, ownerId: 'forged' }, id);
-        assert.equal(response.status, 201); devices[id] = (await response.json()).device; assert.equal(devices[id].ownerId, id);
+        assert.equal(response.status, 201); devices[id] = (await response.json()).device; assert.equal(devices[id].ownerId, id); assert.equal(devices[id].connectionCode, null);
+        devices[id] = await require('../src/services/deviceService').getDevice(id);
       }
       assert.equal((await call('/devices/register', { deviceId: 'host', deviceName: 'Hijacked' }, 'a')).status, 400);
       assert.equal((await call('/devices/host', undefined, 'a')).status, 403);
       assert.equal((await call('/devices', undefined, 'a')).status, 404);
       assert.equal((await call('/connections/device/host', undefined, 'a')).status, 403);
       assert.equal((await call('/notifications/device/host', undefined, 'a')).status, 403);
+      assert.equal((await call('/notifications/push-token', { deviceId: 'host', token: 'ExpoPushToken[fixture_host_12345]' }, 'a')).status, 403);
+      assert.equal((await call('/notifications/push-token/remove', { deviceId: 'host' }, 'a')).status, 403);
+      assert.equal((await call('/notifications/push-token', { deviceId: 'host', token: 'invalid' }, 'host')).status, 400);
     });
+    await db.pool.query("UPDATE devices SET sharing_enabled=true,status='online',location='{\"type\":\"Point\",\"coordinates\":[77.59,12.97]}',location_accuracy=10,location_updated_at=NOW()");
+    await service.configureGroupRange('host', 2000);
+    await t.test('codes cannot join remotely and approval rechecks proximity using the saved group radius', async () => {
+      const deviceService = require('../src/services/deviceService');
+      const hostId = 'near-host', memberId = 'near-member';
+      const code = devices[hostId].connectionCode;
+      assert.equal((await (await call(`/devices/${hostId}`, undefined, hostId)).json()).device.connectionCode, null);
+      assert.equal((await call('/connections/request-by-code', { requesterId: memberId, connectionCode: code }, memberId)).status, 400);
+      assert.equal((await call('/connections/group-range', { deviceId: hostId, rangeMeters: 1000 }, memberId)).status, 403);
+      for (const rangeMeters of [0, 999, 5001, 10000, 2500.5, '1000', null]) assert.equal((await call('/connections/group-range', { deviceId: hostId, rangeMeters }, hostId)).status, 400);
+      assert.equal((await call('/connections/group-range', { deviceId: hostId, rangeMeters: 2000 }, hostId)).status, 200);
+      assert.equal((await (await call(`/devices/${hostId}`, undefined, hostId)).json()).device.connectionCode, code);
+      await deviceService.updateDeviceLocation(memberId, 13.97, 77.59, 10);
+      for (const path of ['/connections/request-by-code', '/connections/request']) {
+        const response = await call(path, { requesterId: memberId, receiverId: hostId, connectionCode: code }, memberId);
+        assert.equal(response.status, 400); assert.match((await response.json()).message, /within 100 m/);
+      }
+      assert.equal((await call(`/connections/preview?deviceId=${memberId}&code=${code}`, undefined, memberId)).status, 400);
+      assert.equal((await service.getPendingRequests(hostId)).length, 0);
+      await deviceService.updateDeviceLocation(memberId, 12.9701, 77.59, 10);
+      await db.pool.query("UPDATE devices SET location_updated_at=NOW()-INTERVAL '31 seconds' WHERE device_id=$1", [hostId]);
+      await assert.rejects(service.sendConnectionRequest(memberId, hostId), /live GPS/);
+      await deviceService.updateDeviceLocation(hostId, 12.97, 77.59, 10);
+      const request = await service.sendConnectionRequestByCode(memberId, code);
+      assert.equal(request.rangeMeters, 2000);
+      await deviceService.updateDeviceLocation(memberId, 13.97, 77.59, 10);
+      assert.equal((await call('/connections/accept', { deviceId: hostId, connectionId: request._id, rangeMeters: 100000 }, hostId)).status, 400);
+      assert.equal((await service.getDeviceConnections(memberId))[0].status, 'pending');
+      await deviceService.updateDeviceLocation(memberId, 12.9701, 77.59, 10);
+      const accepted = await call('/connections/accept', { deviceId: hostId, connectionId: request._id, rangeMeters: 100000 }, hostId);
+      assert.equal(accepted.status, 200); assert.equal((await accepted.json()).connection.rangeMeters, 2000);
+      await assert.rejects(service.configureGroupRange(memberId, 1000), /Only the host/);
+      const fix = { deviceId: memberId, latitude: 12.97, longitude: 77.59, accuracy: 10, timestamp: new Date().toISOString() };
+      assert.equal((await call('/devices/location', fix, hostId)).status, 403);
+      assert.equal((await call('/devices/location', { ...fix, timestamp: new Date(Date.now()-60000).toISOString() }, memberId)).status, 400);
+      assert.equal((await call('/devices/location', fix, memberId)).status, 200);
+    });
+    await t.test('existing 1/2 km constraints migrate and saved slider values survive initialization', async () => {
+      await db.pool.query(`ALTER TABLE connections DROP CONSTRAINT connections_range_meters_check;
+        ALTER TABLE connections ADD CONSTRAINT connections_range_meters_check CHECK (range_meters IN (1000,2000));
+        ALTER TABLE devices DROP CONSTRAINT devices_group_range_meters_check;
+        ALTER TABLE devices ADD CONSTRAINT devices_group_range_meters_check CHECK (group_range_meters IN (1000,2000));`);
+      await db.connectDatabase();
+      const deviceService = require('../src/services/deviceService');
+      assert.equal((await deviceService.getDevice('near-host')).groupRangeMeters, 2000);
+      assert.equal((await service.getDeviceConnections('near-host'))[0].rangeMeters, 2000);
+      for (const rangeMeters of [5000, 2500]) {
+        const response = await call('/connections/group-range', { deviceId: 'near-host', rangeMeters }, 'near-host');
+        assert.equal(response.status, 200);
+        await db.connectDatabase();
+        assert.equal((await deviceService.getDevice('near-host')).groupRangeMeters, rangeMeters);
+        assert.equal((await service.getDeviceConnections('near-host'))[0].rangeMeters, rangeMeters);
+      }
+      for (const meters of [999, 5001]) {
+        await assert.rejects(db.pool.query("UPDATE devices SET group_range_meters=$1 WHERE device_id='near-host'", [meters]), { code: '23514' });
+        await assert.rejects(db.pool.query("UPDATE connections SET range_meters=$1 WHERE receiver_id='near-host'", [meters]), { code: '23514' });
+      }
+    });
+    await db.pool.query('UPDATE devices SET location_updated_at=NOW()');
     await t.test('six simultaneous requests can reserve only three guest spaces', async () => {
       const results = await Promise.all(['a', 'b', 'c', 'd', 'e', 'other'].map((id) => call('/connections/request-by-code', { requesterId: id, connectionCode: devices.host.connectionCode }, id)));
       assert.equal(results.filter((r) => r.status === 201).length, 3);
@@ -48,11 +117,8 @@ test('verified mobile groups: ownership, capacity races, expiry, sockets and pri
       const retry = await call('/connections/request-by-code', { requesterId: first.requesterId, connectionCode: devices.host.connectionCode }, first.requesterId);
       assert.equal((await retry.json()).connection._id, first._id);
       assert.equal((await call('/connections/accept', { connectionId: first._id, deviceId: 'host' }, 'a')).status, 403);
-      for (const rangeMeters of [undefined, '1000', 10000]) {
-        assert.equal((await call('/connections/accept', { connectionId: first._id, deviceId: 'host', rangeMeters })).status, 400);
-      }
       for (const link of links) {
-        const response = await call('/connections/accept', { connectionId: link._id, deviceId: 'host', rangeMeters: 2000 });
+        const response = await call('/connections/accept', { connectionId: link._id, deviceId: 'host', rangeMeters: 10000 });
         assert.equal(response.status, 200); assert.equal((await response.json()).connection.rangeMeters, 2000);
       }
       assert.equal((await call('/connections/accept', { connectionId: first._id, deviceId: 'host' })).status, 200);
@@ -71,6 +137,8 @@ test('verified mobile groups: ownership, capacity races, expiry, sockets and pri
       assert.equal(inbox.notifications.filter((note) => note.kind === 'connection-request').length, 3, 'Retries must not duplicate notifications');
     });
     await t.test('disconnect, cancel and expired requests release capacity', async () => {
+      await service.configureGroupRange('host', 1000);
+      assert.ok((await service.getDeviceConnections('host')).every((link) => link.rangeMeters === 1000));
       const link = (await service.getDeviceConnections('host'))[0];
       await service.disconnectDevice(link._id, 'host');
       const fresh = await service.sendConnectionRequest('spare', 'host');
@@ -116,7 +184,7 @@ test('verified mobile groups: ownership, capacity races, expiry, sockets and pri
       const listener = (data) => { if (!predicate(data)) return; clearTimeout(timer); socket.off(event, listener); resolve(data); };
       socket.on(event, listener);
     });
-    await t.test('range alerts persist once per excursion and hide distant coordinates over HTTP and sockets', async () => {
+    await t.test('range alerts persist once per excursion while distant coordinates continue over HTTP and sockets', async () => {
       const deviceService = require('../src/services/deviceService');
       const { updateRangeAlerts } = require('../src/services/mobileRangeService');
       const host = activeSockets.get('host'), spare = activeSockets.get('spare');
@@ -126,28 +194,28 @@ test('verified mobile groups: ownership, capacity races, expiry, sockets and pri
       await deviceService.setLocationSharing('spare', true);
       await deviceService.updateDeviceLocation('host', 12.97, 77.59, 10);
       const warning = nextEvent(host, 'notification', (data) => data.notification.kind === 'out-of-range');
-      const hidden = nextEvent(host, 'device-location-unavailable', (data) => data.deviceId === 'spare');
-      let leakedFarLocation = false;
-      const watchLocations = (fix) => { if (fix.deviceId === 'spare' && fix.latitude > 13) leakedFarLocation = true; };
+      const distant = nextEvent(host, 'device-location', (data) => data.deviceId === 'spare' && data.latitude > 13);
+      let relayedFarLocation = false;
+      const watchLocations = (fix) => { if (fix.deviceId === 'spare' && fix.latitude > 13) relayedFarLocation = true; };
       host.on('device-location', watchLocations);
       moving.emit('device-location', { deviceId: 'spare', latitude: 13.07, longitude: 77.59, accuracy: 10 });
-      assert.equal((await hidden).rangeState, 'out-of-range');
+      assert.equal((await distant).rangeState, 'out-of-range');
       assert.match((await warning).notification.body, /1 km.*Please contact/);
       const peers = (await (await call('/devices/connected/host')).json()).devices;
       const far = peers.find((device) => device.deviceId === 'spare');
-      assert.equal(far.location, null); assert.equal(far.rangeState, 'out-of-range'); assert.ok(far.distanceMeters > 10000);
+      assert.deepEqual(far.location.coordinates, [77.59, 13.07]); assert.equal(far.rangeState, 'out-of-range'); assert.ok(far.distanceMeters > 10000);
       const nearby = await (await call('/devices/nearby?deviceId=host&latitude=12.97&longitude=77.59&radius=20000')).json();
-      assert.equal(nearby.devices.some((device) => device.deviceId === 'spare'), false, 'A larger search radius must not bypass the connection range');
-      assert.equal((await deviceService.getConnectedDevices('spare')).find((device) => device.deviceId === 'host').location, null);
+      assert.equal(nearby.devices.some((device) => device.deviceId === 'spare'), true, 'A search radius can include connected members outside the group radius');
+      assert.ok((await deviceService.getConnectedDevices('spare')).find((device) => device.deviceId === 'host').location);
       await Promise.all([updateRangeAlerts('host'), updateRangeAlerts('spare'), updateRangeAlerts('host')]);
-      const rangeNotes = async () => (await (await call('/notifications/device/host')).json()).notifications.filter((note) => note.kind === 'out-of-range');
+      const rangeNotes = async () => (await (await call('/notifications/device/host')).json()).notifications.filter((note) => note.kind === 'out-of-range' && note.relatedDeviceId === 'spare');
       assert.equal((await rangeNotes()).length, 1);
       await deviceService.updateDeviceLocation('spare', 12.9701, 77.59, 10);
       assert.ok((await deviceService.getConnectedDevices('host')).find((device) => device.deviceId === 'spare').location);
       assert.equal((await service.getDeviceConnections('spare')).find((link) => link.status === 'accepted').outOfRangeSince, null);
       await deviceService.updateDeviceLocation('spare', 13.07, 77.59, 10);
       assert.equal((await rangeNotes()).length, 2, 'A new excursion creates a new alert');
-      assert.equal(leakedFarLocation, false); host.off('device-location', watchLocations);
+      assert.equal(relayedFarLocation, true); host.off('device-location', watchLocations);
       await deviceService.updateDeviceLocation('spare', 12.9701, 77.59, 10);
       await deviceService.updateDeviceLocation('host', 13.07, 77.59, 10);
       assert.equal((await rangeNotes()).length, 3, 'Moving the host also evaluates range');

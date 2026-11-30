@@ -1,5 +1,6 @@
 const { withTransaction } = require("../config/database");
 const { emitToDevice } = require("../sockets/connectedDevices");
+const { enqueuePush, wakePushWorker } = require("./pushService");
 
 const PAGE_SIZE = 50;
 const MESSAGE_SELECT = `id::text, host_device_id AS "hostId", sender_device_id AS "senderId",
@@ -107,9 +108,17 @@ async function sendMessage(deviceId, input = {}) {
     const inserted = await client.query(`INSERT INTO mobile_chat_messages
       (host_device_id, sender_device_id, sender_name, client_message_id, body) VALUES ($1,$2,$3,$4,$5)
       RETURNING ${MESSAGE_SELECT}`, [group.hostId, deviceId, sender.deviceName, clientMessageId, body]);
-    return { message: inserted.rows[0], group, created: true };
+    const message = inserted.rows[0];
+    for (const member of group.members) {
+      if (member.deviceId !== deviceId) await enqueuePush(client, member.deviceId, `chat:${message.id}:${member.deviceId}`, {
+        title: `${sender.deviceName} · Group chat`, body: [...body].slice(0, 180).join(''),
+        data: { kind: 'chat-message', hostId: group.hostId, messageId: message.id },
+      });
+    }
+    return { message, group, created: true };
   });
   if (saved.created) {
+    wakePushWorker();
     for (const member of saved.group.members) emitToDevice(member.deviceId, "chat-message", { hostId: saved.group.hostId, message: saved.message });
   }
   return { message: saved.message, created: saved.created };

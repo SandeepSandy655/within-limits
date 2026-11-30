@@ -78,7 +78,7 @@ async function getNearbyDevices(req, res) {
     return res.json({
       success: true,
       count: devices.length,
-      radius: Math.min(parsedRadius ?? 2_000, 2_000),
+      radius: parsedRadius ?? 2_000,
       devices,
     });
   } catch (error) {

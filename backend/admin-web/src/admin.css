@@ -194,6 +194,15 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .is-directory .group-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr)); gap:8px; }
 .is-directory .group-item { margin:0; padding:18px 16px; border-color:var(--line); align-items:flex-start; }
 .is-directory .group-list > .empty-state { grid-column:1 / -1; }
+.group-state { display:inline-flex; align-items:center; justify-self:start; width:fit-content; max-width:100%; padding:4px 7px; border:1px solid #dce4e9; border-radius:6px; font-size:11px; font-weight:600; line-height:1.5; color:var(--muted); background:var(--soft); overflow-wrap:anywhere; }
+.group-state-alert { color:#9b3d28; border-color:#e9c5b7; background:#fff1ea; }
+.group-state-attention { color:#855b1c; border-color:#e8d9ba; background:#fff8e8; }
+.group-state-watching { color:#855b1c; border-color:#e8decb; background:#fffbf1; }
+.group-state-confirmed { color:#246b49; border-color:#cde3d4; background:#edf7f0; }
+.is-directory .group-item-alert { border-color:#e9c5b7; background:#fffbf8; }
+.is-directory .group-item-attention { border-color:#e8d9ba; }
+.is-directory .group-copy { flex:1; }
+.filter-count { display:inline-grid; place-items:center; min-width:20px; min-height:20px; padding-inline:4px; border-radius:5px; font-variant-numeric:tabular-nums; background:#e3ece6; }
 .proximity-alerts { margin:16px 24px; padding:18px 20px; border:1px solid #eccabc; border-left:4px solid #ad4e31; border-radius:8px; background:#fff7f2; }
 .proximity-alerts > div > strong { color:#913e26; font-size:15px; }
 .proximity-alerts p { margin-top:5px; color:#795a4d; font-size:12px; line-height:1.6; }
@@ -238,6 +247,8 @@ footer > span:last-child { margin-left: auto; }
 .notice { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 24px; background: #edf6ef; border: 0; border-top: 1px solid #cee2d3; color: #356947; border-radius: 0; font-size: 13px; line-height: 1.5; flex-shrink: 0; }
 .notice button { background: transparent; border: 0; color: inherit; font-size: 21px; }
 .notice-error { background: #fff3ec; border-color: #ebd5c8; color: #995731; }
+.notice-error > span { min-width:0; overflow-wrap:anywhere; }
+.notice.notice-error .quiet-button { flex-shrink:0; border:1px solid #d4ddd7; background:#fff; font-size:12px; color:#34473b; }
 
 /* Access and editors use the same controls and typography as the workspace. */
 .access-shell { min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: #f4f6f5; }
@@ -245,6 +256,8 @@ footer > span:last-child { margin-left: auto; }
 .access-card .brand-mark { margin: 0; }
 .access-card h1 { font-size: 25px; font-weight: 650; letter-spacing: -.025em; margin: 30px 0 8px; }
 .access-card form { display: grid; gap: 16px; margin-top: 26px; }
+.access-card fieldset { display:grid; gap:16px; }
+.access-card .password-toggle { min-height:36px; padding:0; margin-top:-8px; }
 .access-card .text-button { justify-self: start; }
 .error-message { color: #aa492f; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .success-message { color: #356947; font-size: 12px; line-height: 1.6; }
@@ -358,6 +371,8 @@ footer > span:last-child { margin-left: auto; }
 }
 
 @media (max-width: 520px) {
+  .notice-error { flex-wrap:wrap; padding:12px 16px; }
+  .notice.notice-error .quiet-button { min-height:44px; }
   .topbar .quiet-button { font-size: 12px; min-height: 34px; }
   .brand { gap: 8px; }
   .brand-name { font-size: 11px; }

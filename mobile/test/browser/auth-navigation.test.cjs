@@ -38,14 +38,16 @@ after(async () => { await browser?.close(); if (server) await new Promise((resol
 async function captureScreen(page, name) {
   if (!process.env.TEST_SCREENSHOT_DIR) return;
   fs.mkdirSync(process.env.TEST_SCREENSHOT_DIR, { recursive: true });
-  await page.screenshot({ path: path.join(process.env.TEST_SCREENSHOT_DIR, `${name}.png`) });
+  // Allow navigation transitions to finish before capturing the visible screen.
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: path.join(process.env.TEST_SCREENSHOT_DIR, `${name}.png`), animations: 'disabled' });
 }
 
 async function session(t, verified = true, fixtures = {}) {
   const context = await browser.newContext({ viewport: { width: 412, height: 915 }, geolocation: { latitude: 12.97, longitude: 77.59, accuracy: 10 } });
   t.after(() => context.close());
-  const state = { verified, requireEmailVerification: true, lookups: 0, sends: [], applied: 0, refreshes: 0, deviceRequests: 0, signInAttempts: 0, errors: [],
-    device: null, connections: [], notifications: [], approvals: [], sharingChanges: [], ...fixtures };
+  const state = { verified, requireEmailVerification: true, displayName: null, profileUpdates: 0, signups: 0, lookups: 0, sends: [], applied: 0, refreshes: 0, deviceRequests: 0, signInAttempts: 0, errors: [],
+    device: null, connections: [], notifications: [], peers: [], approvals: [], sharingChanges: [], radiusSaves: [], ...fixtures };
   const connections = () => typeof state.connections === 'function' ? state.connections(state.device) : state.connections;
   const email = 'navigation-test@example.test';
   const token = () => {
@@ -61,16 +63,27 @@ async function session(t, verified = true, fixtures = {}) {
     if (url.pathname === '/api/auth/config') return json({ success: true, requireEmailVerification: state.requireEmailVerification, firebase: { apiKey: 'test-api-key', authDomain: 'demo-within-limits.firebaseapp.com', projectId: 'demo-within-limits', appId: 'test-app' } });
     if (url.hostname === 'identitytoolkit.googleapis.com') {
       const body = request.postDataJSON() || {};
-      if (url.pathname.endsWith('accounts:lookup')) { state.lookups++; return json({ users: [{ localId: 'test-user', email, emailVerified: state.verified, providerUserInfo: [{ providerId: 'password', email, rawId: email }], createdAt: '1700000000000', lastLoginAt: '1700000000000' }] }); }
+      if (url.pathname.endsWith('accounts:lookup')) { state.lookups++; return json({ users: [{ localId: 'test-user', email, displayName: state.displayName, emailVerified: state.verified, providerUserInfo: [{ providerId: 'password', email, rawId: email }], createdAt: '1700000000000', lastLoginAt: '1700000000000' }] }); }
       if (url.pathname.endsWith('accounts:signInWithPassword')) {
         state.signInAttempts++;
         if (state.signInError) return json({ error: { message: state.signInError } }, 400);
         return json({ localId: 'test-user', email, idToken: token(), refreshToken: 'test-refresh', expiresIn: '3600' });
       }
-      if (url.pathname.endsWith('accounts:signUp')) return json({ localId: 'test-user', email, idToken: token(), refreshToken: 'test-refresh', expiresIn: '3600' });
+      if (url.pathname.endsWith('accounts:signUp')) { state.signups++; return json({ localId: 'test-user', email, idToken: token(), refreshToken: 'test-refresh', expiresIn: '3600' }); }
       if (url.pathname.endsWith('accounts:sendOobCode')) { state.sends.push(body); return json({ email }); }
       if (url.pathname.endsWith('accounts:resetPassword')) return body.oobCode === 'valid-verification' ? json({ email, requestType: 'VERIFY_EMAIL' }) : json({ error: { message: 'INVALID_OOB_CODE' } }, 400);
-      if (url.pathname.endsWith('accounts:update')) { state.verified = true; state.applied++; return json({ email, localId: 'test-user', emailVerified: true }); }
+      if (url.pathname.endsWith('accounts:update')) {
+        if (typeof body.displayName === 'string') {
+          state.profileUpdates++;
+          if (state.profileUpdateError) return json({ error: { message: state.profileUpdateError } }, 400);
+          if (state.profileUpdateDelay) await new Promise((resolve) => setTimeout(resolve, state.profileUpdateDelay));
+          state.displayName = body.displayName;
+        } else {
+          assert.equal(body.oobCode, 'valid-verification');
+          state.verified = true; state.applied++;
+        }
+        return json({ email, localId: 'test-user', displayName: state.displayName, emailVerified: state.verified });
+      }
       if (url.pathname.endsWith('/projects')) return json({ authorizedDomains: ['localhost', '127.0.0.1'] });
       throw new Error(`Unexpected Firebase request: ${url.pathname}`);
     }
@@ -78,7 +91,7 @@ async function session(t, verified = true, fixtures = {}) {
     if (url.pathname.startsWith('/api/')) {
       state.deviceRequests++;
       if (url.pathname === '/api/devices/register') {
-        state.device = { ...request.postDataJSON(), connectionCode: '12345678', sharingEnabled: false };
+        state.device = { ...request.postDataJSON(), connectionCode: '12345678', sharingEnabled: false, groupRangeMeters: state.device?.groupRangeMeters };
         return json({ success: true, device: state.device });
       }
       if (url.pathname === `/api/devices/${state.device?.deviceId}`) return json({ success: true, device: state.device });
@@ -88,6 +101,13 @@ async function session(t, verified = true, fixtures = {}) {
         return json({ success: true });
       }
       if (url.pathname.startsWith('/api/connections/device/')) return json({ success: true, connections: connections() });
+      if (url.pathname === '/api/connections/group-range') {
+        if (state.missingRadiusRoute) return json({ success: false, message: 'Route not found' }, 404);
+        const body = request.postDataJSON(); state.radiusSaves.push(body.rangeMeters);
+        state.device.groupRangeMeters = body.rangeMeters;
+        return json({ success: true, rangeMeters: body.rangeMeters });
+      }
+      if (url.pathname.startsWith('/api/devices/connected/')) return json({ success: true, devices: state.peers });
       if (url.pathname === '/api/connections/accept') {
         const body = request.postDataJSON(); state.approvals.push(body);
         state.connections = connections().map((connection) => connection._id === body.connectionId ? { ...connection, status: 'accepted', rangeMeters: body.rangeMeters } : connection);
@@ -96,6 +116,14 @@ async function session(t, verified = true, fixtures = {}) {
       if (url.pathname.startsWith('/api/notifications/device/')) return json({ success: true,
         notifications: state.notifications.map((notification) => ({ ...notification, deviceId: state.device.deviceId })),
         unreadCount: state.notifications.filter((notification) => !notification.readAt).length });
+      if (url.pathname === '/api/notifications/trail-groups') return json({ success: true, groups: state.trailGroups || [] });
+      if (url.pathname === '/api/notifications/trail-groups/trail/sos') {
+        state.sosKeys.push(request.postDataJSON().requestKey);
+        if (state.sosKeys.length === 1) return json({ success: false, message: 'Could not confirm delivery.' }, 503);
+        const createdAt = new Date().toISOString();
+        state.trailGroups[0].sentAt = createdAt;
+        return json({ success: true, alert: { id: 'sample-sos', createdAt, acknowledgedAt: null } });
+      }
       if (url.pathname === '/api/notifications/read') {
         const body = request.postDataJSON();
         state.notifications = state.notifications.map((notification) => body.ids.includes(notification.id) ? { ...notification, readAt: new Date().toISOString() } : notification);
@@ -120,12 +148,51 @@ async function session(t, verified = true, fixtures = {}) {
     await open('/sign-in');
     await page.getByLabel('EMAIL ADDRESS', { exact: true }).fill(email);
     await page.getByLabel('PASSWORD', { exact: true }).fill('Example-password-123!');
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await page.getByRole('button', { name: 'Log in', exact: true }).click();
     if (state.verified || !state.requireEmailVerification) await page.getByRole('tab', { name: 'Home', exact: true }).waitFor();
     else await page.getByRole('button', { name: 'I’ve verified my email', exact: true }).waitFor();
   };
   return { page, state, open, login };
 }
+
+test('a trail leader confirms SOS, retries safely, and sees admin acknowledgement', async t => {
+  const { page, login, state } = await session(t, true, { sosKeys: [], trailGroups: [
+    { id: 'trail', name: 'Morning explorers', routeName: 'Campus', sentAt: null, acknowledgedAt: null },
+  ] });
+  await login();
+  await page.getByRole('button', { name: 'Request emergency help' }).click();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(state.sosKeys.length, 0);
+  await page.getByRole('button', { name: 'Request emergency help' }).click();
+  await page.getByRole('button', { name: 'Send SOS to admin' }).click();
+  await page.getByText('Could not confirm delivery.').waitFor();
+  await page.getByRole('button', { name: 'Send SOS to admin' }).click();
+  await page.getByText(/Waiting for the route admin to acknowledge/).waitFor();
+  assert.equal(state.sosKeys[0], state.sosKeys[1]);
+  state.trailGroups[0].acknowledgedAt = new Date().toISOString();
+  await page.getByRole('button', { name: 'Refresh SOS status' }).click();
+  await page.getByText(/Admin acknowledged your last SOS/).waitFor();
+});
+
+test('launch shows progress during startup and the guide can replay it with reduced motion', async (t) => {
+  const { page, open, login } = await session(t);
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/auth/config', async route => { await pending; await route.fallback(); });
+  await open('/sign-in');
+  try {
+    await page.getByText('Restoring your session…', { exact: true }).waitFor();
+    await captureScreen(page, 'app-loading');
+  } finally { release(); }
+  await page.getByLabel('EMAIL ADDRESS', { exact: true }).waitFor();
+  await login();
+  await open('/guide');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.getByRole('button', { name: 'Preview launch screen' }).click();
+  await page.getByText('Launch animation preview').waitFor();
+  await page.getByRole('button', { name: 'Close preview' }).click();
+  await page.getByRole('button', { name: 'Preview launch screen' }).waitFor();
+});
 
 test('web login finishes loading and remains stable while idle', async (t) => {
   const { page, state, open } = await session(t);
@@ -227,41 +294,98 @@ test('members with pending or accepted connections cannot reveal invitations, an
   }
 });
 
-test('hosts must select a range before approving a member', async (t) => {
+test('requests inherit the group radius and require a live nearby check before approval', async (t) => {
   const { page, state, login } = await session(t, true, { connections: (device) => [{ _id: 'join-a', requesterId: 'member-a', receiverId: device.deviceId,
     requesterName: 'Companion', status: 'pending', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600000).toISOString(), rangeMeters: 1000 }] });
   await login(); await page.getByRole('tab', { name: 'Group', exact: true }).click();
   await page.getByRole('tab', { name: 'Requests', exact: true }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Approve', exact: true }).isDisabled(), true);
-  await page.getByRole('radio', { name: '2 km range', exact: true }).click();
-  await page.getByRole('button', { name: 'Approve', exact: true }).click();
-  await page.getByText('Member added with a 2 km range. You’ll be alerted if they go out of reach.', { exact: true }).waitFor();
-  assert.equal(state.approvals.length, 1); assert.equal(state.approvals[0].rangeMeters, 2000);
+  await page.getByRole('button', { name: 'Approve nearby member', exact: true }).waitFor();
+  await page.getByText('Group radius · 1 km from you', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('radio').count(), 0);
+  await page.getByRole('button', { name: 'Approve nearby member', exact: true }).click();
+  await page.getByText('Connect to the server and keep both apps open to join nearby.', { exact: true }).waitFor();
+  assert.equal(state.approvals.length, 0);
   assert.deepEqual(state.errors, []);
 });
 
-test('account shows the coming-soon subscription and prompts for location only while sharing is unavailable', async (t) => {
+test('hosts save a 1–5 km slider radius before an invitation is revealed', async (t) => {
+  const { page, state, login } = await session(t);
+  await login(); await page.getByRole('tab', { name: 'Pair', exact: true }).click();
+  await page.getByRole('button', { name: 'Save radius & show invitation', exact: true }).waitFor();
+  const slider = page.getByRole('slider', { name: 'Group radius', exact: true });
+  assert.equal(await slider.getAttribute('min'), '1000');
+  assert.equal(await slider.getAttribute('max'), '5000');
+  assert.equal(await slider.getAttribute('step'), '100');
+  assert.equal(await slider.inputValue(), '1000');
+  assert.equal(await page.getByRole('radio').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Share', exact: true }).count(), 0);
+  await slider.press('End');
+  await page.getByText('5 km radius', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Save radius & show invitation', exact: true }).click();
+  await page.getByRole('button', { name: 'Refresh nearby invitation', exact: true }).waitFor();
+  assert.deepEqual(state.radiusSaves, [5000]);
+  await slider.press('Home');
+  for (let step = 0; step < 15; step++) await slider.press('ArrowRight');
+  await page.getByText('2.5 km radius', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Save radius & show invitation', exact: true }).isDisabled(), false);
+  assert.equal(await page.getByRole('button', { name: 'Share', exact: true }).count(), 0);
+  await page.getByRole('button', { name: 'Save radius & show invitation', exact: true }).click();
+  await page.getByRole('button', { name: 'Refresh nearby invitation', exact: true }).waitFor();
+  assert.deepEqual(state.radiusSaves, [5000, 2500]);
+  await page.getByText('Connect to the server and keep both apps open to join nearby.', { exact: true }).waitFor();
+  await page.getByRole('tab', { name: 'Home', exact: true }).click();
+  await page.getByRole('tab', { name: 'Pair', exact: true }).click();
+  await page.getByText('2.5 km radius', { exact: true }).waitFor();
+  await captureScreen(page, 'group-radius');
+  assert.deepEqual(state.errors, []);
+});
+
+test('an outdated server explains the missing radius route and keeps the invitation hidden', async (t) => {
+  const { page, state, login } = await session(t, true, { missingRadiusRoute: true });
+  await login(); await page.getByRole('tab', { name: 'Pair', exact: true }).click();
+  await page.getByRole('button', { name: 'Save radius & show invitation', exact: true }).click();
+  await page.getByText('This server needs an update to support this feature. Deploy the latest backend, then try again.', { exact: true }).waitFor();
+  assert.equal(state.device.groupRangeMeters, undefined);
+  assert.equal(await page.getByRole('button', { name: 'Share', exact: true }).count(), 0);
+  assert.deepEqual(state.errors, []);
+});
+
+test('a distant member stays visible in Group and Nearby and no pause switch is shown', async (t) => {
+  const { page, state, login, open } = await session(t, true, {
+    connections: (device) => [{ _id: 'far-link', requesterId: 'far', receiverId: device.deviceId, requesterName: 'Distant member', status: 'accepted', rangeMeters: 1000 }],
+    peers: [{ deviceId: 'far', deviceName: 'Distant member', status: 'online', sharingEnabled: true,
+      location: { type: 'Point', coordinates: [77.59, 13.97] }, locationUpdatedAt: new Date().toISOString(), accuracy: 10, rangeMeters: 1000, rangeState: 'out-of-range' }],
+  });
+  await login(); await page.getByRole('tab', { name: 'Group', exact: true }).click();
+  await page.getByText('Distant member', { exact: true }).waitFor();
+  await page.getByText('Outside the group radius. Their shared position remains on the map and continues updating.', { exact: true }).waitFor();
+  await captureScreen(page, 'outside-radius');
+  await open('/nearby'); await page.getByText('Distant member', { exact: true }).waitFor();
+  await open('/sharing'); await page.getByText('Location sharing', { exact: true }).first().waitFor();
+  assert.equal(await page.getByRole('button', { name: /Pause/ }).count(), 0);
+  assert.deepEqual(state.errors, []);
+});
+
+test('account shows the coming-soon subscription and offers location sharing while it is unavailable', async (t) => {
   const { page, state, login } = await session(t);
   await login(); await page.getByRole('tab', { name: 'Account', exact: true }).click();
   await page.getByText('Up to 4 devices, including the host.', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Upgrade · Coming soon', exact: true }).isDisabled(), true);
   await captureScreen(page, 'account');
-  await page.getByRole('button', { name: 'Manage location sharing', exact: true }).click();
-  await page.getByText('Turn on location sharing?', { exact: true }).waitFor();
-  await captureScreen(page, 'location-prompt');
-  await page.getByRole('button', { name: 'Not now', exact: true }).click();
+  await page.getByRole('button', { name: 'Turn on location sharing', exact: true }).waitFor();
   assert.equal(new URL(page.url()).pathname, '/account');
   await page.context().grantPermissions(['geolocation'], { origin });
-  await page.getByRole('button', { name: 'Manage location sharing', exact: true }).click();
   await page.getByRole('button', { name: 'Turn on location sharing', exact: true }).click();
   await page.getByText('Enabled', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Manage location sharing', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Turn on location sharing', exact: true }).count(), 0);
   assert.ok(state.sharingChanges.includes(true));
   await page.context().clearPermissions();
+  const stoppedSharing = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/devices/sharing' && response.request().postDataJSON()?.sharingEnabled === false);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.getByRole('button', { name: 'Manage location sharing', exact: true }).waitFor();
-  await page.getByText('Location is off', { exact: true }).waitFor();
+  await stoppedSharing;
+  await page.getByRole('button', { name: 'Turn on location sharing', exact: true }).waitFor();
+  assert.equal(state.sharingChanges.at(-1), false);
+  assert.equal(await page.getByText('Enabled', { exact: true }).count(), 0);
   assert.deepEqual(state.errors, []);
 });
 
@@ -286,7 +410,7 @@ test('email action callbacks accept valid codes, reject invalid codes, and provi
   await page.getByText(/This verification link is invalid or has already been used/).waitFor();
   assert.equal(state.applied, 0);
   await open('/sign-in?mode=verifyEmail&oobCode=valid-verification');
-  await page.getByText('Email verified. You can now sign in or return to the app.', { exact: true }).waitFor();
+  await page.getByText('Email verified. You can now log in or return to the app.', { exact: true }).waitFor();
   assert.equal(state.applied, 1);
   await open('/sign-in?verification=complete&appReturn=' + encodeURIComponent('exp://192.168.1.20:8081/--/sign-in'));
   await page.getByRole('button', { name: 'Return to the app', exact: true }).waitFor();
@@ -299,7 +423,9 @@ test('disabling verification lets a waiting account enter after reload and stops
   await login();
   await page.getByRole('button', { name: 'I’ve verified my email', exact: true }).waitFor();
   state.requireEmailVerification = false;
+  const registered = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/devices/register');
   await page.reload({ waitUntil: 'domcontentloaded' });
+  await registered;
   await page.getByRole('tab', { name: 'Home', exact: true }).waitFor();
   assert.ok(state.deviceRequests > 0);
   assert.equal(state.verified, false, 'Access must not falsely mark the email as verified');
@@ -312,17 +438,22 @@ test('disabling verification lets a waiting account enter after reload and stops
   assert.deepEqual(state.errors, []);
 });
 
-test('registration without verification opens Home without sending an email and still protects signed-out routes', async (t) => {
-  const { page, state, open } = await session(t, false, { requireEmailVerification: false });
+test('registration without verification saves the name before Home and still protects logged-out routes', async (t) => {
+  const { page, state, open } = await session(t, false, { requireEmailVerification: false, profileUpdateDelay: 1500 });
   await open('/connections');
   await page.getByLabel('EMAIL ADDRESS', { exact: true }).waitFor();
   assert.equal(state.deviceRequests, 0);
   await page.getByRole('tab', { name: 'Create account', exact: true }).click();
+  await page.getByLabel('NAME', { exact: true }).fill('  Asha Rao  ');
   await page.getByLabel('EMAIL ADDRESS', { exact: true }).fill('navigation-test@example.test');
   await page.getByLabel('PASSWORD', { exact: true }).fill('Example-password-123!');
   await page.getByLabel('CONFIRM PASSWORD', { exact: true }).fill('Example-password-123!');
   await page.getByRole('button', { name: 'Create account', exact: true }).click();
   await page.getByRole('tab', { name: 'Home', exact: true }).waitFor();
+  await page.getByRole('tab', { name: 'Account', exact: true }).click();
+  await page.getByText('Asha Rao', { exact: true }).nth(1).waitFor();
+  assert.equal(state.device.deviceName, 'Asha Rao');
+  assert.equal(state.displayName, 'Asha Rao');
   assert.equal(state.sends.length, 0);
   assert.equal(state.verified, false);
   assert.ok(state.deviceRequests > 0);
@@ -334,18 +465,18 @@ test('password sign-in pauses after throttling, blocks keyboard retries, and kee
   await page.clock.install();
   await open('/sign-in');
   await page.getByLabel('EMAIL ADDRESS', { exact: true }).fill('navigation-test@example.test');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
   await page.getByText('Enter your Within Limits password. Use Forgot password if you need to reset it.', { exact: true }).waitFor();
   assert.equal(state.signInAttempts, 0, 'Empty passwords must not be sent to Firebase');
   await page.getByLabel('PASSWORD', { exact: true }).fill('Example-password-123!');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
   await page.getByText(/Firebase has temporarily limited requests/).waitFor();
-  assert.equal(await page.getByRole('button', { name: /Try sign-in again in/ }).isDisabled(), true);
+  assert.equal(await page.getByRole('button', { name: /Try logging in again in/ }).isDisabled(), true);
   await page.getByLabel('PASSWORD', { exact: true }).press('Enter');
   await page.getByLabel('PASSWORD', { exact: true }).press('Enter');
   await page.getByRole('tab', { name: 'Create account', exact: true }).click();
-  await page.getByRole('tab', { name: 'Sign in', exact: true }).click();
-  assert.equal(await page.getByRole('button', { name: /Try sign-in again in/ }).isDisabled(), true);
+  await page.getByRole('tab', { name: 'Log in', exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: /Try logging in again in/ }).isDisabled(), true);
   assert.equal(state.signInAttempts, 1, 'Retrying or switching forms must not submit another password attempt');
   await page.getByRole('button', { name: 'Forgot password?', exact: true }).click();
   await page.getByText('If this email has an account, you’ll receive a password reset link.', { exact: true }).waitFor();
@@ -354,9 +485,9 @@ test('password sign-in pauses after throttling, blocks keyboard retries, and kee
   assert.equal(await page.getByRole('button', { name: /Request another reset in/ }).isDisabled(), true);
   for (let i = 0; i < 65; i++) await page.clock.runFor(1000);
   assert.equal(state.signInAttempts, 1, 'Cooldown expiry must never retry sign-in automatically');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Log in', exact: true }).waitFor();
   state.signInError = null;
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('button', { name: 'Log in', exact: true }).click();
   await page.getByRole('tab', { name: 'Home', exact: true }).waitFor();
   assert.equal(state.signInAttempts, 2);
   assert.deepEqual(state.errors, []);
@@ -367,16 +498,59 @@ test('registration keeps its verification notice and adds the login callback to 
   await open('/sign-in');
   await page.getByRole('button', { name: 'Continue with Google', exact: true }).waitFor();
   await page.getByRole('tab', { name: 'Create account', exact: true }).click();
+  await page.getByLabel('NAME', { exact: true }).fill('  Asha Rao  ');
   await page.getByLabel('EMAIL ADDRESS', { exact: true }).fill('navigation-test@example.test');
   await page.getByLabel('PASSWORD', { exact: true }).fill('Example-password-123!');
   await page.getByLabel('CONFIRM PASSWORD', { exact: true }).fill('Example-password-123!');
+  await captureScreen(page, 'create-account-name');
   await page.getByRole('button', { name: 'Create account & verify email', exact: true }).click();
   await page.getByText('Verification email sent. Check your inbox and spam folder, open the link, then return to the app.', { exact: true }).waitFor();
   assert.equal(state.sends.length, 1);
   assert.equal(state.sends[0].continueUrl, `${origin}/sign-in?verification=complete`);
+  assert.equal(state.displayName, 'Asha Rao');
+  assert.equal(state.verified, false, 'Saving a name must not verify the email');
+  assert.equal(state.applied, 0);
   assert.equal(state.deviceRequests, 0);
+  await captureScreen(page, 'email-verification');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: 'I’ve verified my email', exact: true }).waitFor();
+  assert.equal(state.deviceRequests, 0, 'Reloading must preserve the verification gate');
   state.verified = true;
   await page.getByRole('tab', { name: 'Home', exact: true }).waitFor();
+  await page.getByRole('tab', { name: 'Account', exact: true }).click();
+  await page.getByText('Asha Rao', { exact: true }).nth(1).waitFor();
+  assert.equal(state.device.deviceName, 'Asha Rao');
+  await captureScreen(page, 'signup-account-name');
   assert.ok(state.refreshes > 0);
+  assert.deepEqual(state.errors, []);
+});
+
+test('signup requires a name and a failed profile save retries without creating another account', async (t) => {
+  const { page, state, open } = await session(t, false, { profileUpdateError: 'TOO_MANY_ATTEMPTS_TRY_LATER' });
+  await open('/sign-in');
+  assert.equal(await page.getByLabel('NAME', { exact: true }).count(), 0);
+  await page.getByRole('tab', { name: 'Create account', exact: true }).click();
+  await page.getByLabel('NAME', { exact: true }).fill('   ');
+  await page.getByLabel('EMAIL ADDRESS', { exact: true }).fill('navigation-test@example.test');
+  await page.getByLabel('PASSWORD', { exact: true }).fill('Example-password-123!');
+  await page.getByLabel('CONFIRM PASSWORD', { exact: true }).fill('Example-password-123!');
+  await page.getByRole('button', { name: 'Create account & verify email', exact: true }).click();
+  await page.getByText('Enter your name. This is the name your group will see.', { exact: true }).waitFor();
+  assert.equal(state.signups, 0);
+  await page.getByLabel('NAME', { exact: true }).fill('Asha Rao');
+  await page.getByRole('button', { name: 'Create account & verify email', exact: true }).click();
+  await page.getByRole('button', { name: 'Retry saving name', exact: true }).waitFor();
+  assert.equal(state.signups, 1);
+  assert.equal(state.sends.length, 0);
+  assert.equal(state.deviceRequests, 0);
+  assert.equal(state.verified, false);
+  state.profileUpdateError = null;
+  await page.getByRole('button', { name: 'Retry saving name', exact: true }).click();
+  await page.getByText('Verification email sent. Check your inbox and spam folder, open the link, then return to the app.', { exact: true }).waitFor();
+  assert.equal(state.signups, 1);
+  assert.equal(state.profileUpdates, 2);
+  assert.equal(state.displayName, 'Asha Rao');
+  assert.equal(state.sends.length, 1);
+  assert.equal(state.deviceRequests, 0);
   assert.deepEqual(state.errors, []);
 });

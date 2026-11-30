@@ -2,22 +2,26 @@ import type { Device } from './connectionService';
 import type { DeviceLocation } from './locationService';
 
 export function visibleGroupDevices(devices: Device[], location: DeviceLocation | null, online = true, now = Date.now()) {
-  if (!location || !online || locationFreshness(location.timestamp, now, online) !== 'Live location'
-    || location.accuracy == null || !Number.isFinite(location.accuracy) || location.accuracy < 0 || location.accuracy > 100
-    || !Number.isFinite(location.latitude) || Math.abs(location.latitude) > 90
-    || !Number.isFinite(location.longitude) || Math.abs(location.longitude) > 180) return [];
+  const selfIsLive = !!location && locationFreshness(location.timestamp, now, online) === 'Live location'
+    && location.accuracy != null && Number.isFinite(location.accuracy) && location.accuracy >= 0 && location.accuracy <= 100
+    && Number.isFinite(location.latitude) && Math.abs(location.latitude) <= 90
+    && Number.isFinite(location.longitude) && Math.abs(location.longitude) <= 180;
   return devices.flatMap((peer) => {
     const coordinates = peer.location?.coordinates;
     if (!coordinates || coordinates.length !== 2 || peer.sharingEnabled !== true
-      || (peer.rangeState && peer.rangeState !== 'within-range')
-      || peer.accuracy == null || !Number.isFinite(peer.accuracy) || peer.accuracy < 0 || peer.accuracy > 100
-      || locationFreshness(peer.locationUpdatedAt, now, peer.status === 'online') !== 'Live location'
       || !Number.isFinite(coordinates[0]) || Math.abs(coordinates[0]) > 180
       || !Number.isFinite(coordinates[1]) || Math.abs(coordinates[1]) > 90) return [];
-    const distance = distanceMeters(location, { latitude: coordinates[1], longitude: coordinates[0] });
-    const range = peer.rangeMeters === 2000 ? 2000 : 1000;
-    return distance <= range ? [{ ...peer, distance }] : [];
-  }).sort((first, second) => first.distance - second.distance);
+    const stale = locationFreshness(peer.locationUpdatedAt, now, online && peer.status === 'online') !== 'Live location';
+    const accurate = peer.accuracy != null && Number.isFinite(peer.accuracy) && peer.accuracy >= 0 && peer.accuracy <= 100;
+    const distance = selfIsLive && !stale && accurate ? distanceMeters(location!, { latitude: coordinates[1], longitude: coordinates[0] }) : null;
+    const rangeState = distance != null ? (distance > (peer.rangeMeters || 1000) ? 'out-of-range' : 'within-range') : 'unavailable';
+    return [{ ...peer, distance, stale, rangeState }];
+  }).sort((first, second) => (first.distance ?? Infinity) - (second.distance ?? Infinity));
+}
+
+export function rangeLabel(peer: { rangeState?: string; rangeMeters?: number }) {
+  const radius = `${(peer.rangeMeters || 1000) / 1000} km`;
+  return peer.rangeState === 'out-of-range' ? `Outside ${radius} radius` : peer.rangeState === 'within-range' ? `Within ${radius} radius` : 'Range needs fresh GPS';
 }
 
 export function locationFreshness(timestamp?: string | null, now = Date.now(), online = true): string {

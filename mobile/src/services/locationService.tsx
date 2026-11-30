@@ -1,6 +1,7 @@
 import * as Location from 'expo-location';
 import { Alert, Linking, Platform } from 'react-native';
 import { getSocket } from './socketService';
+import { api } from './api';
 export interface DeviceLocation { deviceId: string; latitude: number; longitude: number; accuracy: number | null; speed: number | null; heading: number | null; timestamp: string; }
 let subscription: Location.LocationSubscription | null = null;
 let generation = 0;
@@ -70,5 +71,17 @@ export async function startLiveLocation(deviceId: string, onLocation?: (location
   }, (message) => onError?.(message));
   if (generation !== ownGeneration) { next.remove(); return; }
   subscription = next; heartbeat = setInterval(send, 15_000);
+}
+export async function uploadCurrentLocation(deviceId: string): Promise<DeviceLocation> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const fix = await Promise.race([
+      Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+      new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('GPS is taking too long. Move outdoors and try again.')), 25_000); }),
+    ]);
+    const location = { deviceId, ...fix.coords, timestamp: new Date(fix.timestamp).toISOString() };
+    await api('/api/devices/location', location);
+    return location;
+  } finally { if (timeout) clearTimeout(timeout); }
 }
 export function stopLiveLocation() { generation++; subscription?.remove(); subscription = null; if (heartbeat) clearInterval(heartbeat); heartbeat = null; latest = null; sentAt = 0; }

@@ -8,16 +8,18 @@ export default function GroupHistory({ routes, request, revision, formatTime }) 
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const historyKey = routes.filter(route => !routeId || route.id === routeId)
+    .map(route => [route.id, route.revision, route.completedGroups].join(":")).join(",");
   useEffect(() => {
     let active = true; setLoading(true); setError("");
     request(`/history?page=${page}${routeId ? `&routeId=${routeId}` : ""}`).then(data => { if (active) setResult(data); }).catch(failure => { if (active) setError(failure.message); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [routeId, page, revision]);
+  }, [request, routeId, page, historyKey, revision]);
   useEffect(() => {
     let active = true; setDetail(null); if (!selected) return;
     request(`/history/${selected}`).then(data => { if (active) setDetail(data); }).catch(failure => { if (active) setError(failure.message); });
     return () => { active = false; };
-  }, [selected]);
+  }, [request, selected, revision]);
   return <section className="history-page" aria-label="Route history">
     <div className="history-toolbar"><div><h2>Completed route history</h2><p>Every group’s completed journey, with its members and checkpoint log.</p></div><label>Route<select value={routeId} onChange={event => { setRouteId(event.target.value); setPage(1); setSelected(""); }}><option value="">All routes</option>{routes.map(route => <option key={route.id} value={route.id}>{route.name}</option>)}</select></label></div>
     {error && <p className="notice notice-error" role="alert">{error}</p>}

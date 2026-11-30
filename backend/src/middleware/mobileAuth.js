@@ -3,14 +3,14 @@ const { pool } = require("../config/database");
 const { isEmailVerificationRequired } = require("../config/authPolicy");
 
 async function verifyMobileToken(token) {
-  if (typeof token !== "string" || !token) throw Object.assign(new Error("Sign in to continue."), { status: 401 });
+  if (typeof token !== "string" || !token) throw Object.assign(new Error("Log in to continue."), { status: 401 });
   let claims;
   try { claims = await getFirebaseAdminAuth().verifyIdToken(token, true); }
   catch (error) {
     const tokenError = error.code?.startsWith("auth/");
-    throw Object.assign(new Error(tokenError ? "Your session expired. Please sign in again." : "Sign-in is temporarily unavailable."), { status: tokenError ? 401 : 503 });
+    throw Object.assign(new Error(tokenError ? "Your session expired. Please log in again." : "Login is temporarily unavailable."), { status: tokenError ? 401 : 503 });
   }
-  if (!claims.email) throw Object.assign(new Error("Sign in with an email account to continue."), { status: 403 });
+  if (!claims.email) throw Object.assign(new Error("Log in with an email account to continue."), { status: 403 });
   if (isEmailVerificationRequired() && claims.email_verified !== true) throw Object.assign(new Error("Verify your email before registering a device or joining a group."), { status: 403 });
   return { uid: claims.uid, email: claims.email, expiresAt: claims.exp * 1000 };
 }

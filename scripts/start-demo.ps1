@@ -14,6 +14,6 @@ try {
   if (!$demoAddress) { throw 'The tunnel has not returned an address. Check docker compose logs demo-tunnel.' }
   Write-Host "Demo backend: $demoAddress"
   Write-Host 'Keep Docker and this laptop running during the demo. A tunnel restart may change this address.'
-  Write-Host "Deploy the admin from backend/admin-web with: npx vercel --prod --build-env VITE_API_BASE_URL=$demoAddress"
-  node scripts/local-backend.cjs
+  Write-Host "For the hosted admin build, set VITE_API_BASE_URL to $demoAddress and run npm run build:render from backend/admin-web."
+  node mobile/scripts/backend-address.cjs
 } finally { Pop-Location }

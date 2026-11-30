@@ -1,14 +1,23 @@
 #include <Arduino.h>
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+#include <BLE.h>
+#else
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
+#endif
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#if ESP_ARDUINO_VERSION_MAJOR >= 4 && BLE_NIMBLE
+#include <host/ble_gap.h>
+#else
 #include <esp_gap_ble_api.h>
+#endif
 #include <esp_system.h>
 #include <sys/time.h>
 #include <atomic>
+#include "BeaconReceiver.h"
 
 #if __has_include("config.h")
 #include "config.h"
@@ -17,6 +26,9 @@
 #endif
 
 // Classic ESP32, built-in BLE. Select Huge APP partition for BLE + Wi-Fi.
+// IndieSemiC ISC-Beacon-V01 setup (Serial Monitor, 115200): send D to scan,
+// identify the ISC tag and send its number. Selection persists across resets.
+// P restores the connected-phone reference. The ESP32 owns the reporting token.
 constexpr char SERVICE_UUID[] = "4f6c0001-b5a3-4f01-9f58-51f59c12a001";
 constexpr char TAG_ID_UUID[] = "4f6c0002-b5a3-4f01-9f58-51f59c12a001";
 // Buzzer signal wire is connected to D23 (GPIO23), as in the user's wiring.
@@ -24,18 +36,19 @@ constexpr int BUZZER_PIN = 23;
 // Buzzer sound frequency: 2000 Hz (2 kHz).
 constexpr int BUZZER_FREQUENCY_HZ = 2000;
 
-// ONE-METRE PROXIMITY CALIBRATION:
-// RSSI is NOT a direct measurement in metres. First measure the filtered RSSI
-// with the Android phone connected and held exactly 1 metre from the ESP32.
-// Set FAR_RSSI to that measured value (for example, -70). When the signal is
-// weaker than this threshold for several samples, the system marks FAR.
-// Adjust this one value later to change the practical alert boundary.
-constexpr int FAR_RSSI = -70;   // <-- CHANGE THIS after the 1-metre calibration.
-constexpr int NEAR_RSSI = FAR_RSSI + 6; // Hysteresis prevents rapid NEAR/FAR flicker.
+// Calibrate FAR_RSSI with the tag at the intended boundary. RSSI depends on placement.
+constexpr int FAR_RSSI = -70;
+constexpr int NEAR_RSSI = FAR_RSSI + 6;
+constexpr int BEACON_CLEARLY_FAR_RSSI = FAR_RSSI - 6;
+constexpr uint32_t BEACON_WEAK_CONFIRM_MS = 250;  // Ignore copies of one advertising event.
 constexpr uint32_t LOST_MS = 8000, REPORT_MS = 5000;
+// Packets usually arrive 4 s apart. Two strong readings on the bench were 16 s apart.
+constexpr uint32_t BEACON_LOST_MS = 22000;
+constexpr uint32_t BEACON_WEAK_LOST_MS = 15000;
 
 struct LinkSample {
   uint8_t address[6];
+  uint16_t handle;
   bool connected;
   int rssi;
   uint32_t sampledAt, revision, connection;
@@ -43,14 +56,20 @@ struct LinkSample {
 LinkSample linkSample = {};
 portMUX_TYPE linkLock = portMUX_INITIALIZER_UNLOCKED;
 Preferences settings;
+BeaconReceiver beaconReceiver;
+String reference;
+char candidates[9][18]{};
+unsigned int candidateCount = 0;
 char tagId[16], bootId[33];
 // 0 = disabled; 1 or 2 = enabled (kept for compatibility with saved settings).
 // The buzzer is driven with tone(), so HIGH/LOW polarity selection is not used.
 uint8_t buzzerMode = 0;
-bool armed = false, haveFilter = false;
-float filteredRssi = 0;
+bool armed = false, haveSample = false;
+float reportRssi = 0;  // Filtered in connected-phone mode, latest packet in beacon mode.
 uint8_t nearCount = 0, farCount = 0;
 uint32_t lastSample = 0, lastRevision = 0, lastConnection = 0, lastRssiRequest = 0;
+bool weakBeaconPending = false;
+uint32_t firstWeakBeaconAt = 0, lastBeaconLog = 0;
 uint32_t lastReport = 0, sequence = 0, testStarted = 0;
 bool testingBuzzer = false;
 enum class Proximity { Waiting, Near, Far, Lost };
@@ -73,6 +92,7 @@ const char* stateName(Proximity value) {
   }
 }
 
+#if ESP_ARDUINO_VERSION_MAJOR < 4
 class PhoneCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer*, esp_ble_gatts_cb_param_t* param) override {
     portENTER_CRITICAL(&linkLock);
@@ -87,13 +107,12 @@ class PhoneCallbacks : public BLEServerCallbacks {
     portEXIT_CRITICAL(&linkLock);
   }
 } phoneCallbacks;
+#endif
 
-void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
-  if (event != ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT || param->read_rssi_cmpl.status != ESP_BT_STATUS_SUCCESS) return;
-  const int rssi = param->read_rssi_cmpl.rssi;
+void storePhoneRssi(const uint8_t* address, int rssi) {
   if (rssi < -127 || rssi > 20) return; // 127 means unavailable.
   portENTER_CRITICAL(&linkLock);
-  if (linkSample.connected && memcmp(linkSample.address, param->read_rssi_cmpl.remote_addr, 6) == 0) {
+  if (linkSample.connected && memcmp(linkSample.address, address, 6) == 0) {
     linkSample.rssi = rssi;
     linkSample.sampledAt = millis();
     ++linkSample.revision;
@@ -101,7 +120,66 @@ void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
   portEXIT_CRITICAL(&linkLock);
 }
 
-void updateProximity(uint32_t now) {
+#if ESP_ARDUINO_VERSION_MAJOR < 4 || BLE_BLUEDROID
+// The explicit declaration also keeps Arduino's prototype generator inside this guard.
+void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param);
+void gapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
+  if (event == ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT && param->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+    storePhoneRssi(param->read_rssi_cmpl.remote_addr, param->read_rssi_cmpl.rssi);
+  }
+}
+#endif
+
+void observePhoneRssi(int rssi, uint32_t sampledAt) {
+  lastSample = sampledAt;
+  reportRssi = haveSample ? 0.25f * rssi + 0.75f * reportRssi : rssi;
+  haveSample = true;
+  Serial.printf("BLE RSSI raw: %d dBm | filtered: %.1f dBm | far threshold: %d dBm\n",
+                rssi, reportRssi, FAR_RSSI);
+  if (reportRssi >= NEAR_RSSI) { nearCount = min(nearCount + 1, 3); farCount = 0; }
+  else if (reportRssi <= FAR_RSSI) { farCount = min(farCount + 1, 4); nearCount = 0; }
+  else { nearCount = farCount = 0; }
+  if (nearCount >= 3) { armed = true; state = Proximity::Near; }
+  else if (armed && farCount >= 4) state = Proximity::Far;
+}
+
+void observeBeaconRssi(int rssi, uint32_t sampledAt) {
+  const Proximity previous = state;
+  const bool first = !haveSample && !armed;
+  const uint32_t gap = sampledAt - lastSample;
+  lastSample = sampledAt;
+  haveSample = true;
+  reportRssi = rssi;
+
+  if (rssi >= NEAR_RSSI) {
+    armed = true;
+    state = Proximity::Near;
+  } else if (armed && (state == Proximity::Lost || rssi <= BEACON_CLEARLY_FAR_RSSI)) {
+    state = Proximity::Far;
+  }
+
+  if (state == Proximity::Near && rssi <= FAR_RSSI) {
+    if (!weakBeaconPending || gap >= BEACON_WEAK_LOST_MS) {
+      weakBeaconPending = true;
+      firstWeakBeaconAt = sampledAt;
+    } else if (sampledAt - firstWeakBeaconAt >= BEACON_WEAK_CONFIRM_MS) {
+      state = Proximity::Far;
+      weakBeaconPending = false;
+    }
+  } else {
+    weakBeaconPending = false;
+  }
+
+  // Limit serial traffic on fast tags without skipping their proximity decisions.
+  if (first || state != previous || sampledAt - lastBeaconLog >= 500) {
+    lastBeaconLog = sampledAt;
+    Serial.printf("Beacon RSSI: %d dBm", rssi);
+    if (!first) Serial.printf(" | packet gap: %lu ms", static_cast<unsigned long>(gap));
+    Serial.println();
+  }
+}
+
+void pollPhone(uint32_t now) {
   LinkSample sample;
   portENTER_CRITICAL(&linkLock);
   sample = linkSample;
@@ -109,36 +187,65 @@ void updateProximity(uint32_t now) {
   if (sample.connection != lastConnection) {
     lastConnection = sample.connection;
     lastRevision = sample.revision;
-    haveFilter = false;
+    haveSample = false;
     nearCount = farCount = 0;
     Serial.println("Phone connected. Keep it nearby to arm.");
   }
   if (sample.connected && now - lastRssiRequest >= 1000) {
     lastRssiRequest = now;
+#if ESP_ARDUINO_VERSION_MAJOR >= 4 && BLE_NIMBLE
+    int8_t rssi;
+    if (ble_gap_conn_rssi(sample.handle, &rssi) == 0) storePhoneRssi(sample.address, rssi);
+#else
     esp_ble_gap_read_rssi(sample.address);
+#endif
   }
   if (sample.connected && sample.revision != lastRevision) {
     lastRevision = sample.revision;
-    lastSample = sample.sampledAt;
-    filteredRssi = haveFilter ? 0.25f * sample.rssi + 0.75f * filteredRssi : sample.rssi;
-    haveFilter = true;
-    Serial.printf("BLE RSSI raw: %d dBm | filtered: %.1f dBm | 1m threshold: %d dBm\\n",
-                  sample.rssi, filteredRssi, FAR_RSSI);
-    if (filteredRssi >= NEAR_RSSI) { nearCount = min(nearCount + 1, 3); farCount = 0; }
-    else if (filteredRssi <= FAR_RSSI) { farCount = min(farCount + 1, 4); nearCount = 0; }
-    else { nearCount = farCount = 0; }
-    if (nearCount >= 3) { armed = true; state = Proximity::Near; }
-    else if (armed && farCount >= 4) state = Proximity::Far;
+    observePhoneRssi(sample.rssi, sample.sampledAt);
   }
-  if (armed && now - lastSample >= LOST_MS) {
-    state = Proximity::Lost;
-    haveFilter = false;
+}
+
+void updateProximity(uint32_t now) {
+  uint32_t lostAfter = LOST_MS;
+  if (reference == "phone") {
+    pollPhone(now);
+  } else {
+    BeaconReading reading;
+    if (beaconReceiver.take(reading)) {
+      if (reference == "discover") {
+        for (unsigned i = 0; i < candidateCount; ++i)
+          if (strcmp(candidates[i], reading.address) == 0) return;
+        if (candidateCount < 9) {
+          strcpy(candidates[candidateCount++], reading.address);
+          if (reading.iscService) {
+            Serial.printf("%u: %s  ISC  %d dBm\n", candidateCount, reading.address, reading.rssi);
+          } else {
+            Serial.printf("%u: %s  %s  major %u minor %u  %d dBm\n", candidateCount,
+                          reading.address, reading.uuid, reading.major, reading.minor, reading.rssi);
+          }
+        }
+      } else {
+        observeBeaconRssi(reading.rssi, reading.sampledAt);
+      }
+    }
+    lostAfter = reportRssi <= FAR_RSSI ? BEACON_WEAK_LOST_MS : BEACON_LOST_MS;
+  }
+  // Sample callbacks can run after the loop took its initial timestamp.
+  if ((armed || haveSample) && millis() - lastSample >= lostAfter) {
+    if (armed) state = Proximity::Lost;
+    haveSample = false;
+    weakBeaconPending = false;
     nearCount = farCount = 0;
   }
 }
 
 void driveBuzzer(bool on) {
-  if (!buzzerMode || !on) {
+  static bool sounding = false;
+  const bool requested = buzzerMode && on;
+  if (requested == sounding) return;
+  sounding = requested;
+  if (!requested) {
     // Stop the waveform completely. This avoids a DC level that may only click.
     noTone(BUZZER_PIN);
     return;
@@ -149,10 +256,27 @@ void driveBuzzer(bool on) {
   tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);
 }
 
+void selectReference(const char* value) {
+  if (!settings.putString("reference", value)) {
+    Serial.println("Could not save reference. Try again.");
+    return;
+  }
+  driveBuzzer(false);
+  Serial.println("Reference saved. Restarting BLE.");
+  Serial.flush();
+  ESP.restart();
+}
+
 void readBuzzerSetup(uint32_t now) {
   while (Serial.available()) {
     const char command = tolower(Serial.read());
-    if (command == 'l' || command == 'h') {
+    if (command == 'd') selectReference("discover");
+    else if (command == 'p') selectReference("phone");
+    else if (reference == "discover" && command >= '1' && command <= '9') {
+      const unsigned index = command - '1';
+      if (index < candidateCount) selectReference(candidates[index]);
+      else Serial.println("Choose a listed beacon number.");
+    } else if (command == 'l' || command == 'h') {
       buzzerMode = command == 'l' ? 1 : 2;
       settings.putUChar("buzzer", buzzerMode);
       pinMode(BUZZER_PIN, OUTPUT);
@@ -174,9 +298,12 @@ void readBuzzerSetup(uint32_t now) {
   // Manual test: one full second of audible tone.
   if (testingBuzzer && now - testStarted >= 1000) testingBuzzer = false;
 
+  static bool wasAlarming = false;
+  static uint32_t alarmStarted = 0;
   const bool alarm = armed && (state == Proximity::Far || state == Proximity::Lost);
-  // Proximity alarm pattern: 600ms tone followed by 400ms silence.
-  driveBuzzer(testingBuzzer || (alarm && (now % 1000 < 600)));
+  if (alarm && !wasAlarming) alarmStarted = now;
+  wasAlarming = alarm;
+  driveBuzzer(testingBuzzer || (alarm && (now - alarmStarted) % 1000 < 600));
 }
 
 bool missing(const char* value) { return !value[0] || strstr(value, "CHANGE_ME") || strstr(value, "YOUR_PC_IP"); }
@@ -262,7 +389,7 @@ void queueReport(uint32_t now, bool changed) {
   snprintf(report.observedAt, sizeof(report.observedAt), "%s.%03ldZ", seconds, static_cast<long>(tv.tv_usec / 1000));
   strcpy(report.state, stateName(state));
   report.hasRssi = state == Proximity::Near || state == Proximity::Far;
-  report.rssi = lroundf(filteredRssi);
+  report.rssi = lroundf(reportRssi);
   report.buzzerEnabled = buzzerMode != 0;
   xQueueOverwrite(reports, &report);
 }
@@ -284,7 +411,83 @@ void setup() {
   }
   const uint64_t chip = ESP.getEfuseMac();
   snprintf(tagId, sizeof(tagId), "WL-%04X%08lX", static_cast<unsigned int>((chip >> 32) & 0xFFFF), static_cast<unsigned long>(chip & 0xFFFFFFFF));
+  reference = settings.getString("reference", "phone");
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+  if (!BLE.begin(tagId)) {
+    Serial.println("BLE initialization failed. Reset the ESP32 to retry.");
+    return;
+  }
+#else
   BLEDevice::init(tagId);
+#endif
+  if (reference == "phone") {
+    startPhoneReference();
+  } else {
+    if (!beaconReceiver.begin(reference)) {
+      Serial.println("BLE scan failed. Reset the ESP32 to retry.");
+    } else if (reference == "discover") Serial.println("Beacon discovery. Bring your ISC tag close and send its listed number (1-9).");
+    else {
+      Serial.printf("Scanning for beacon %s. Bring it near to arm.\n", reference.c_str());
+      Serial.printf("Beacon timing: near >= %d dBm | far <= %d dBm twice or <= %d dBm once\n",
+                    NEAR_RSSI, FAR_RSSI, BEACON_CLEARLY_FAR_RSSI);
+      Serial.printf("Beacon silence limit: %lu s after a weak packet, %lu s otherwise\n",
+                    static_cast<unsigned long>(BEACON_WEAK_LOST_MS / 1000), static_cast<unsigned long>(BEACON_LOST_MS / 1000));
+    }
+  }
+  Serial.println("D: discover beacons | P: phone reference | L/H: enable buzzer | T: test | X: disable");
+  if (reference == "discover") return;  // Setup scans never produce live telemetry.
+  uint8_t nonce[16]; esp_fill_random(nonce, sizeof(nonce));
+  for (uint8_t i=0; i<sizeof(nonce); ++i) snprintf(bootId+2*i, 3, "%02x", nonce[i]);
+  reports = xQueueCreate(1, sizeof(Report));
+  if (!reports || xTaskCreate(networkTask, "wifi-report", 8192, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("Network task failed. Reset the board.");
+  }
+}
+
+void startPhoneReference() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+#if BLE_BLUEDROID
+  BLE.setCustomGapHandler([](void* event, void* param) {
+    gapEvent(*static_cast<esp_gap_ble_cb_event_t*>(event), static_cast<esp_ble_gap_cb_param_t*>(param));
+    return 0;
+  });
+#endif
+  BLEServer server = BLE.createServer();
+  server.onConnect([](BLEServer&, const BLEConnInfo& conn) {
+    portENTER_CRITICAL(&linkLock);
+    conn.getAddress().toEspBdAddr(linkSample.address);
+    linkSample.handle = conn.getHandle();
+    linkSample.connected = true;
+    ++linkSample.connection;
+    portEXIT_CRITICAL(&linkLock);
+  });
+  server.onDisconnect([](BLEServer&, const BLEConnInfo& conn, uint8_t) {
+    portENTER_CRITICAL(&linkLock);
+    if (linkSample.handle == conn.getHandle()) linkSample.connected = false;
+    portEXIT_CRITICAL(&linkLock);
+  });
+  server.advertiseOnDisconnect(true);
+  BLEService service = server.createService(BLEUUID(SERVICE_UUID));
+  BLECharacteristic identity = service.createCharacteristic(BLEUUID(TAG_ID_UUID), BLEProperty::Read, BLEPermission::ReadOpen);
+  identity.setValue(String(tagId));
+  if (!server.start()) {
+    Serial.println("BLE phone service failed to start.");
+    return;
+  }
+  BLEAdvertisementData data, response;
+  data.setFlags(BLEAdvFlag::GeneralDisc | BLEAdvFlag::BrEdrNotSupported);
+  data.addServiceUUID(BLEUUID(SERVICE_UUID));
+  response.setName(tagId);
+  BLEAdvertising advertising = BLE.getAdvertising();
+  advertising.setAdvertisementData(data);
+  advertising.setScanResponse(true);
+  advertising.setScanResponseData(response);
+  advertising.setInterval(100, 150);
+  if (!advertising.start()) {
+    Serial.println("BLE phone advertising failed to start.");
+    return;
+  }
+#else
   BLEDevice::setCustomGapHandler(gapEvent);
   BLEServer* server = BLEDevice::createServer();
   server->setCallbacks(&phoneCallbacks);
@@ -297,15 +500,9 @@ void setup() {
   BLEAdvertising* advertising = BLEDevice::getAdvertising();
   advertising->setAdvertisementData(data); advertising->setScanResponseData(response);
   advertising->setMinInterval(0x00A0); advertising->setMaxInterval(0x00F0); advertising->start();
-  uint8_t nonce[16]; esp_fill_random(nonce, sizeof(nonce));
-  for (uint8_t i=0; i<sizeof(nonce); ++i) snprintf(bootId+2*i, 3, "%02x", nonce[i]);
-  reports = xQueueCreate(1, sizeof(Report));
-  if (!reports || xTaskCreate(networkTask, "wifi-report", 8192, nullptr, 1, nullptr) != pdPASS) {
-    Serial.println("Network task failed. Reset the board.");
-  }
+#endif
   Serial.print("BLE name: "); Serial.println(tagId);
   Serial.println("nRF Connect: scan for this ESP32 name, CONNECT, and keep the link active.");
-  Serial.println("Buzzer setup: send L (active-low) or H (active-high), then T to test.");
   Serial.println("For 1m calibration: hold phone exactly 1m away and note filtered RSSI.");
 }
 

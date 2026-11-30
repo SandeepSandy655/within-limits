@@ -15,7 +15,7 @@ test("everyone nearby requires a fresh linked report for every active member", (
   assert.equal(groupProximity({ ...group, members: [] }, [], now).together, false);
 });
 test("old assignments, offline snapshots and foreign groups never confirm presence", () => {
-  for(const extra of [{ assignmentFresh: false }, { online: false }, { receivedAt: new Date(now - 31000).toISOString() }, { observedAt: new Date(now - 31000).toISOString() }, { observedAt: "invalid" }, { groupId: "other" }, { routeId: "other" }, { revokedAt: new Date(now).toISOString() }]) {
+  for(const extra of [{ assignmentFresh: false }, { online: false }, { receivedAt: new Date(now - 31000).toISOString() }, { observedAt: new Date(now - 31000).toISOString() }, { receivedAt: new Date(now + 1000).toISOString() }, { observedAt: new Date(now + 1000).toISOString() }, { observedAt: "invalid" }, { groupId: "other" }, { routeId: "other" }, { revokedAt: new Date(now).toISOString() }]) {
     const summary = groupProximity(group, [monitor("a"), monitor("b", extra)], now);
     assert.equal(summary.together, false); assert.equal(summary.near, 1);
   }

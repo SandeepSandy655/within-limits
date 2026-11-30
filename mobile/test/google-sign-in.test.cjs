@@ -61,8 +61,8 @@ function loadService({ expoGo = false, nativeModule = true, platform = 'android'
 
 test('Expo Go never loads the native Google SDK for sign-in or sign-out', async () => {
   const { service, events } = loadService({ expoGo: true, nativeModule: false });
-  assert.match(service.googleSignInUnavailableReason(), /email sign-in in Expo Go/);
-  await assert.rejects(service.signInWithGoogle(), /email sign-in in Expo Go/);
+  assert.match(service.googleSignInUnavailableReason(), /email login in Expo Go/);
+  await assert.rejects(service.signInWithGoogle(), /email login in Expo Go/);
   await service.signOutGoogle();
   assert.deepEqual(events, []);
 });
@@ -70,8 +70,8 @@ test('Expo Go never loads the native Google SDK for sign-in or sign-out', async 
 test('missing native modules are safe even when the runtime is not identified as Expo Go', async () => {
   for (const platform of ['android', 'ios']) {
     const { service, events } = loadService({ nativeModule: false, platform });
-    assert.match(service.googleSignInUnavailableReason(), /build does not include Google sign-in/);
-    await assert.rejects(service.signInWithGoogle(), /build does not include Google sign-in/);
+    assert.match(service.googleSignInUnavailableReason(), /build does not include Google login/);
+    await assert.rejects(service.signInWithGoogle(), /build does not include Google login/);
     await service.signOutGoogle();
     assert.deepEqual(events, [], `${platform} must not evaluate the SDK entry point`);
   }
@@ -79,12 +79,12 @@ test('missing native modules are safe even when the runtime is not identified as
 
 test('a missing OAuth client is reported before loading the native SDK', async () => {
   const { service, events } = loadService({ clientId: '  ' });
-  await assert.rejects(service.signInWithGoogle(), /Use email sign-in.*credentials are configured/);
+  await assert.rejects(service.signInWithGoogle(), /Use email login.*credentials are configured/);
   await service.signOutGoogle();
   assert.deepEqual(events, []);
 });
 
-test('configured native builds exchange the Google token with Firebase and can sign out', async () => {
+test('configured native builds exchange the Google token with Firebase and can log out', async () => {
   for (const platform of ['android', 'ios']) {
     const { service, events } = loadService({ platform, clientId: ' test-client ' });
     assert.equal(service.googleSignInUnavailableReason(), null);
@@ -99,7 +99,7 @@ test('configured native builds exchange the Google token with Firebase and can s
 });
 
 test('cancelled or tokenless Google responses never create a Firebase session', async () => {
-  for (const [result, message] of [[{ type: 'cancelled' }, /cancelled/], [{ type: 'success', data: {} }, /sign-in token/]]) {
+  for (const [result, message] of [[{ type: 'cancelled' }, /cancelled/], [{ type: 'success', data: {} }, /login token/]]) {
     const { service, events } = loadService({ result });
     await assert.rejects(service.signInWithGoogle(), message);
     assert.equal(events.some(([event]) => event === 'firebase'), false);

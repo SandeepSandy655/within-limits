@@ -98,8 +98,7 @@ async function acceptConnection(
     const connection =
       await connectionService.acceptConnection(
         connectionId,
-        deviceId,
-        req.body.rangeMeters
+        deviceId
       );
 
     notifyConnectionAccepted(connection);
@@ -196,7 +195,7 @@ async function ringDevice(req, res) {
     });
     return res.json({ success: true, delivered, message: delivered
       ? "Alert sent. They can also find it in Notifications."
-      : "Notification saved. They will see it when they reopen the app." });
+      : "Alert saved. A push notification will be attempted if they enabled notifications." });
   } catch (error) {
     return res.status(400).json({ success: false, message: error.message });
   }

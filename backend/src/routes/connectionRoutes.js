@@ -16,6 +16,15 @@ const { requireMobileUser, requireOwnDevice, limitPairing } = require("../middle
 const service = require("../services/connectionService");
 const { notifyConnectionRejected } = require("../sockets/connectedDevices");
 router.use(requireMobileUser);
+router.post("/group-range", requireOwnDevice(), async (req, res, next) => {
+  try {
+    const rangeMeters = await service.configureGroupRange(req.body.deviceId, req.body.rangeMeters);
+    await require("../services/mobileRangeService").updateRangeAlerts(req.body.deviceId);
+    const peers = await service.getConnectedDeviceIds(req.body.deviceId);
+    for (const id of [req.body.deviceId, ...peers]) require("../sockets/connectedDevices").emitToDevice(id, "connection-range-changed", { rangeMeters });
+    res.json({ success: true, rangeMeters });
+  } catch (error) { error.status = 400; next(error); }
+});
 router.get("/preview", requireOwnDevice("query"), limitPairing, async (req, res) => {
   try { res.json({ success: true, host: await service.previewHost(req.query.code, req.query.deviceId) }); }
   catch (error) { res.status(400).json({ success: false, message: error.message }); }

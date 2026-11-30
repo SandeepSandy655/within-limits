@@ -3,6 +3,7 @@ const { pool, withTransaction } = require("../config/database");
 const { InputError, id, routeInput, groupInput, reportInput } = require("./trackingValidation");
 const { registerTrip, finishTripIfComplete } = require("./tripLifecycle");
 const { getProximityOverview } = require("./proximityService");
+const { openAlerts } = require("./trailSos");
 
 const STALE_AFTER_MS = 5 * 60_000;
 const hashToken = (token) => createHash("sha256").update(token).digest("hex");
@@ -18,6 +19,9 @@ async function saveRoute(body, routeId, admin) {
     if (routeId) {
       const existing = await accessibleRoute(client, key, admin, true);
       if (body.revision !== existing.revision) throw new InputError("This route was changed elsewhere. Close the editor, refresh, and try again.", 409);
+      if ((await client.query("SELECT 1 FROM learning_recordings WHERE route_id=$1 AND ended_at IS NULL LIMIT 1", [key])).rowCount) {
+        throw new InputError("Stop the data recording before editing this route so its measurements keep the same route layout.", 409);
+      }
       if (route.mapMode && route.mapMode !== existing.map_mode && (await client.query("SELECT 1 FROM checkpoint_reports WHERE route_id=$1 LIMIT 1", [key])).rowCount) throw new InputError("Create a new route to change the map type after scans have been recorded.", 409);
       const existingPoints = await client.query(`SELECT c.id, c.latitude, c.longitude,
         EXISTS (SELECT 1 FROM checkpoint_reports r WHERE r.checkpoint_id = c.id) AS visited
@@ -67,15 +71,17 @@ async function createGroup(body, admin) {
     return key;
   });
 }
-async function getOverview(admin) {
+async function getOverview(admin, includeSos = true) {
   const routesResult = await pool.query(`SELECT id, name, region, path, revision, map_mode AS "mapMode", auto_enroll AS "autoEnroll",
     (SELECT COUNT(*)::int FROM tracked_groups g WHERE g.route_id=monitoring_routes.id AND g.completed_at IS NOT NULL) AS "completedGroups",
     (SELECT COUNT(*)::int FROM tracking_members m JOIN tracked_groups g ON g.id = m.group_id WHERE g.route_id = monitoring_routes.id AND m.exited_at IS NOT NULL) AS "exitedCount"
     FROM monitoring_routes WHERE archived_at IS NULL AND ($1 = 'super_admin' OR owner_uid = $2) ORDER BY created_at, id`, [admin.role, admin.uid]);
   const routeIds = routesResult.rows.map((route) => route.id);
-  const [checkpointsResult, groupsResult, membersResult, visitsResult, completedResult] = await Promise.all([
+  if (!routeIds.length) return { success: true, generatedAt: new Date().toISOString(), staleAfterSeconds: STALE_AFTER_MS / 1000,
+    routes: [], groups: [], completedTrips: [], proximityMonitors: [], ...(includeSos && { sosAlerts: await openAlerts(admin) }) };
+  const [checkpointsResult, groupsResult, membersResult, visitsResult, completedResult, sosAlerts] = await Promise.all([
     pool.query(`SELECT id, route_id AS "routeId", name, latitude, longitude FROM checkpoints WHERE route_id = ANY($1::uuid[]) ORDER BY position, id`, [routeIds]),
-    pool.query(`SELECT g.id, g.route_id AS "routeId", g.name, g.leader_name AS "leaderName", g.auto_enroll AS "autoEnroll",
+    pool.query(`SELECT g.id, g.route_id AS "routeId", g.name, g.leader_name AS "leaderName", g.leader_email AS "leaderEmail", g.auto_enroll AS "autoEnroll",
       (SELECT COUNT(*)::int FROM tracking_members m WHERE m.group_id=g.id) AS "totalMembers",
       (SELECT COUNT(*)::int FROM tracking_members m WHERE m.group_id=g.id AND m.exited_at IS NOT NULL) AS "finishedMembers"
       FROM tracked_groups g WHERE route_id = ANY($1::uuid[]) AND g.completed_at IS NULL AND EXISTS (SELECT 1 FROM tracking_members m WHERE m.group_id = g.id AND m.active) ORDER BY created_at, id`, [routeIds]),
@@ -93,18 +99,25 @@ async function getOverview(admin) {
       JOIN LATERAL (SELECT id, name FROM checkpoints WHERE route_id = g.route_id ORDER BY position DESC, id DESC LIMIT 1) cp ON TRUE
       WHERE g.route_id = route.id AND m.exited_at IS NOT NULL ORDER BY m.exited_at DESC, m.id LIMIT 50
     ) recent ON TRUE WHERE route.id = ANY($1::uuid[]) ORDER BY recent."exitedAt" DESC`, [routeIds]),
+    includeSos ? openAlerts(admin) : null,
   ]);
-  const routes = routesResult.rows.map((route) => ({ ...route, checkpoints: checkpointsResult.rows.filter((cp) => cp.routeId === route.id) }));
+  const checkpointsByRoute = Map.groupBy(checkpointsResult.rows, cp => cp.routeId);
+  const membersByGroup = Map.groupBy(membersResult.rows, member => member.groupId);
+  const visitsByGroup = Map.groupBy(visitsResult.rows, visit => visit.groupId);
+  const routes = routesResult.rows.map((route) => ({ ...route, checkpoints: checkpointsByRoute.get(route.id) || [] }));
   const now = Date.now();
   const groups = groupsResult.rows.map((group) => {
-    const members = membersResult.rows.filter((member) => member.groupId === group.id).map((member) => ({ ...member, status: !member.lastSeen ? "waiting" : now - new Date(member.lastSeen).getTime() > STALE_AFTER_MS ? "stale" : "active" }));
-    const visits = visitsResult.rows.filter((visit) => visit.groupId === group.id);
+    const members = (membersByGroup.get(group.id) || []).map((member) => ({ ...member, status: !member.lastSeen ? "waiting" : now - new Date(member.lastSeen).getTime() > STALE_AFTER_MS ? "stale" : "active" }));
+    const visits = visitsByGroup.get(group.id) || [];
     const latest = members.filter((member) => member.lastSeen).sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen))[0];
     return { ...group, members, visits, lastSeen: latest?.lastSeen || null, checkpointId: latest?.checkpointId || null,
       status: !latest ? "waiting" : members.some((member) => member.status !== "active") ? "attention" : "active",
       completedCheckpoints: visits.filter((visit) => visit.seen === members.length).length };
   });
-  return { success: true, generatedAt: new Date(now).toISOString(), staleAfterSeconds: STALE_AFTER_MS / 1000, routes, groups, completedTrips: completedResult.rows, proximityMonitors: await getProximityOverview(routeIds, now) };
+  const { arrivalPredictions } = require("./learningService");
+  const [predictedGroups, proximityMonitors] = await Promise.all([arrivalPredictions(routes, groups, now), getProximityOverview(routeIds, now)]);
+  return { success: true, generatedAt: new Date(now).toISOString(), staleAfterSeconds: STALE_AFTER_MS / 1000, routes,
+    groups: predictedGroups, completedTrips: completedResult.rows, proximityMonitors, ...(includeSos && { sosAlerts }) };
 }
 async function receiveReport(token, body) {
   if (typeof token !== "string" || token.length < 32 || token.length > 300) throw new InputError("Invalid reporting credential.", 401);

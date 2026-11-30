@@ -14,6 +14,14 @@
       },
       "oauth_client": [
         {
+          "client_id": "107274052342-gf6un4fe6dfato8f8juu6m8jq7qk7fsa.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.withinlimits.app",
+            "certificate_hash": "f9b0941f8747fccf6f872016aeee50a0df0ea300"
+          }
+        },
+        {
           "client_id": "107274052342-s75p521sjsviep3booni47rt39g39deq.apps.googleusercontent.com",
           "client_type": 3
         }

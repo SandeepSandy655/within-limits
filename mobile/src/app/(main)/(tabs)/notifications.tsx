@@ -16,7 +16,7 @@ export default function NotificationsScreen() {
     lock.current = true; setBusy(true); setError('');
     try {
       await device.markRead(ids);
-      if (notification) router.navigate(notification.kind === 'connection-request' ? '/requests' : '/connections');
+      if (notification && notification.kind !== 'trail-sos') router.navigate(notification.kind === 'connection-request' ? '/requests' : '/connections');
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not mark notifications as read.'); }
     finally { lock.current = false; setBusy(false); }
   }
@@ -24,6 +24,7 @@ export default function NotificationsScreen() {
   return <Page>
     <View style={{ gap: 5 }}><Text style={ui.title}>Updates from your circle.</Text><Text style={ui.subtitle}>Host alerts, range warnings and connection activity, all in one place.</Text></View>
     <ErrorNotice message={error || device.notificationError} />
+    <View style={ui.notice}><AppIcon name="bell" color={colors.green} /><Text style={ui.body}>{device.pushStatus}</Text></View>
     {unread.length > 0 && <Button title="Mark as read" secondary busy={busy} onPress={() => void read(unread.map((notification) => notification.id))} />}
     {device.notifications.length ? device.notifications.map((notification) => <Pressable key={notification.id}
       accessibilityRole="button" accessibilityLabel={`${notification.readAt ? '' : 'Unread. '}${notification.title}. ${notification.body}`}
@@ -33,7 +34,7 @@ export default function NotificationsScreen() {
         <View style={{ flex: 1 }}><Text style={[ui.heading, { fontSize: 17 }]}>{notification.title}</Text><Text style={ui.small}>{new Date(notification.createdAt).toLocaleString()}</Text></View>
         {!notification.readAt && <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.green }} />}
       </View>
-      <Text style={ui.body}>{notification.body}</Text><Text style={[ui.small, { color: colors.green, fontWeight: '700' }]}>{notification.kind === 'connection-request' ? 'View join request' : 'Open your group'} →</Text>
+      <Text style={ui.body}>{notification.body}</Text>{notification.kind !== 'trail-sos' && <Text style={[ui.small, { color: colors.green, fontWeight: '700' }]}>{notification.kind === 'connection-request' ? 'View join request' : 'Open your group'} →</Text>}
     </Pressable>) : <EmptyState icon="bell" title={device.loading ? 'Loading your updates' : 'No notifications yet'} description="When your host looks for you or someone goes out of range, their alert will appear here. Join requests also appear in Group → Requests." />}
     <Button title="Refresh notifications" icon="refresh" secondary disabled={busy || !device.profile} onPress={() => void device.refreshNotifications()} />
     <Text style={[ui.small, { textAlign: 'center' }]}>Alerts are saved here even while the app is closed.</Text>

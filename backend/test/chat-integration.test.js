@@ -34,6 +34,10 @@ test('group chat: membership, persistence, live delivery, retries and removal', 
     for (const id of ['host', 'a', 'b', 'pending', 'outsider', 'other-host', 'other-member']) {
       assert.equal((await call('/devices/register', { deviceId: id, deviceName: `Phone ${id}` }, id)).status, 201);
     }
+    const freshPhones = () => db.pool.query("UPDATE devices SET sharing_enabled=true,status='online',location='{\"type\":\"Point\",\"coordinates\":[77.59,12.97]}',location_accuracy=10,location_updated_at=NOW()");
+    await freshPhones();
+    await service.configureGroupRange('host', 1000);
+    await service.configureGroupRange('other-host', 2000);
     for (const id of ['a', 'b', 'pending']) {
       links[id] = await service.sendConnectionRequest(id, 'host');
       if (id !== 'pending') await service.acceptConnection(links[id]._id, 'host', 1000);
@@ -111,12 +115,14 @@ test('group chat: membership, persistence, live delivery, retries and removal', 
       assert.equal((await history('host', '?hostId=other-host')).messages.some((message) => message.id === foreign.id), false);
     });
     await t.test('late joins and rejoining never expose earlier group messages', async () => {
+      await freshPhones();
       await service.acceptConnection(links.pending._id, 'host', 1000);
       assert.equal((await history('pending')).messages.length, 0);
       const oldKey = (await summary('a')).group.membershipKey;
       await service.disconnectDevice(links.a._id, 'a');
       assert.equal((await call('/chat/device/a', undefined, 'a')).status, 403);
       assert.equal((await send('a', 'Removed member', randomUUID(), oldKey)).status, 403);
+      await freshPhones();
       const fresh = await service.sendConnectionRequest('a', 'host');
       await service.acceptConnection(fresh._id, 'host', 2000);
       assert.equal((await history('a')).messages.length, 0);

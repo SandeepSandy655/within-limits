@@ -12,7 +12,7 @@ test("landing page, sliding navigation, group disclosure, route setup and comple
   const go = async (name) => {
     await page.getByRole("button",{name:"Open dashboard menu",exact:true}).click();
     await page.getByRole("dialog",{name:"Dashboard menu"}).waitFor();
-    await page.getByRole("link",{name,exact:true}).click();
+    await page.getByRole("dialog",{name:"Dashboard menu"}).getByRole("link",{name,exact:true}).click();
     assert.equal(await page.getByRole("dialog",{name:"Dashboard menu"}).count(),0);
   };
   const capture = async (name) => {
@@ -20,10 +20,14 @@ test("landing page, sliding navigation, group disclosure, route setup and comple
   };
   try {
     await page.goto(base);
-    await page.getByRole("heading",{name:/Keep every group/}).waitFor();
+    await page.getByRole("heading",{name:"Group monitoring"}).waitFor();
     assert.equal(await page.locator(".checkpoint-map").count(),0);
     assert.equal(await page.getByRole("button",{name:"Clear registered data",exact:true}).count(),0);
     await capture("landing-desktop");
+    assert.doesNotMatch(await page.locator("main").innerText(), /model accuracy|balanced accuracy|mean arrival error|simulated scenarios|simulation results/i);
+    await page.getByRole("region", { name: "Latest checkpoint scans" }).getByRole("button").first().click();
+    await page.getByRole("heading", { name: "Garden trail", exact: true }).waitFor();
+    await go("Dashboard");
     await page.getByRole("button",{name:"Open dashboard menu"}).click();
     await capture("sidebar-desktop");
     await page.keyboard.press("Escape");
@@ -90,7 +94,7 @@ test("landing page, sliding navigation, group disclosure, route setup and comple
     for(const viewport of [{width:1440,height:700},{width:1024,height:650},{width:390,height:844}]) {
       await page.setViewportSize(viewport);
       await page.goto(`${base}#dashboard`);
-      await page.getByRole("heading",{name:/Keep every group/}).waitFor();
+      await page.getByRole("heading",{name:"Group monitoring"}).waitFor();
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
       await capture(`landing-${viewport.width}`);
       await go("Routes & checkpoints");
@@ -109,5 +113,25 @@ test("landing page, sliding navigation, group disclosure, route setup and comple
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     }
     assert.deepEqual(errors,[]);
+    await page.goto(`${base}#routes`);
+    const nav = page.getByRole("navigation", { name: "Admin pages" });
+    await nav.getByRole("link", { name: "History" }).click();
+    assert.equal(await nav.getByRole("link", { name: "History" }).getAttribute("aria-current"), "page");
+    const sos = page.getByRole("alert", { name: "Trail SOS alerts" });
+    assert.equal(await sos.count(), 0);
+    await page.evaluate(() => window.__sendTrailSos());
+    await sos.waitFor({ timeout: 3000 });
+    assert.match(await sos.innerText(), /Asha requested help/);
+    await nav.getByRole("link", { name: "Routes & checkpoints" }).click();
+    await page.goBack();
+    await page.getByRole("heading", { name: "Route history", exact: true }).waitFor();
+    await sos.getByRole("button", { name: "Acknowledge" }).click();
+    await sos.waitFor({ state: "detached" });
+    await nav.getByRole("link", { name: "Groups" }).click();
+    await page.getByRole("button", { name: /Morning explorers/ }).click();
+    await page.getByText("Trail leader SOS setup").click();
+    await page.getByLabel("Leader account email").fill("leader@example.test");
+    await page.getByRole("button", { name: "Link leader" }).click();
+    await page.getByText(/Leader linked/).waitFor();
   } finally { await browser.close(); }
 });

@@ -15,6 +15,7 @@ COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm,sharing=locked npm ci --omit=dev --no-audit --no-fund
 
 COPY src ./src
+COPY models ./models
 COPY --from=admin-build /public/admin ./public/admin
 
 EXPOSE 5000

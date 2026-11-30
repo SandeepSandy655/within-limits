@@ -8,10 +8,12 @@ backend/atlas-credentials.env
 *.log
 backend/.private/
 firmware/**/config.h
+firmware/**/config.h.*.tmp
 
 # Personal notes and presentation files stay on this computer.
 *.md
 *.MD
+!/README.md
 *.pptx
 *.ppt
 *.PPTX
@@ -19,8 +21,12 @@ firmware/**/config.h
 *.potx
 *.ppsx
 reports/
+*.docx
+*.pdf
+/backend/ml/simulation-report.json
 
 # Credentials and machine-specific state.
+**/.vscode/
 **/.env*
 !**/.env.example
 **/.private/
@@ -38,3 +44,7 @@ reports/
 backend/public/admin/
 .DS_Store
 Thumbs.db
+**/__pycache__/
+**/*.pyc
+**/.venv/
+backend/.ml-runtime/

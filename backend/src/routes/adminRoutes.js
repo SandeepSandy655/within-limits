@@ -10,6 +10,18 @@ const { renameCardHolder } = require("../services/cardAssignments");
 const router = express.Router();
 
 router.get("/overview", requireAdmin, getOverview);
+router.get("/sos/inbox", requireAdmin, async (req, res) => {
+  const controller = new AbortController();
+  res.once("close", () => controller.abort());
+  const result = await require("../services/trailSos").waitForInbox(req.adminUser, req.query.cursor, controller.signal);
+  if (!res.destroyed) res.set("Cache-Control", "no-store").json(result);
+});
+router.put("/groups/:groupId/leader", requireAdmin, async (req, res) => {
+  res.json(await require("../services/trailSos").assignLeader(req.params.groupId, req.body?.email, req.adminUser));
+});
+router.post("/sos/:alertId/acknowledge", requireAdmin, async (req, res) => {
+  res.json(await require("../services/trailSos").acknowledge(req.params.alertId, req.adminUser));
+});
 router.get("/history", requireAdmin, async (req, res, next) => {
   try { res.set("Cache-Control", "no-store"); res.json(await getGroupHistory(req.adminUser, req.query)); } catch (error) { next(error); }
 });

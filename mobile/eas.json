@@ -5,7 +5,10 @@
   },
   "build": {
     "base": {
-      "node": "24.22.1"
+      "node": "24.22.1",
+      "env": {
+        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "107274052342-s75p521sjsviep3booni47rt39g39deq.apps.googleusercontent.com"
+      }
     },
     "development": {
       "extends": "base",
@@ -24,8 +27,7 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_LOCAL_BACKEND": "true",
-        "EXPO_PUBLIC_API_URL": "http://10.64.9.109:5000"
+        "EXPO_PUBLIC_LOCAL_BACKEND": "true"
       }
     },
     "preview": {
@@ -36,7 +38,8 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_LOCAL_BACKEND": "false"
+        "EXPO_PUBLIC_LOCAL_BACKEND": "false",
+        "EXPO_PUBLIC_API_URL": "https://within-limits.onrender.com"
       }
     },
     "production": {

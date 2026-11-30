@@ -7,7 +7,8 @@ import { resolveServerAddress, validateBackendAddress } from './serverAddress';
 
 export const CAN_CONFIGURE_BACKEND = __DEV__ || process.env.EXPO_PUBLIC_LOCAL_BACKEND === 'true';
 export let SERVER_URL = resolveServerAddress({
-  configuredUrl: process.env.EXPO_PUBLIC_API_URL,
+  // Installed Wi-Fi builds use the address saved on each phone, independent of build-time IPs.
+  configuredUrl: !__DEV__ && process.env.EXPO_PUBLIC_LOCAL_BACKEND === 'true' ? undefined : process.env.EXPO_PUBLIC_API_URL,
   development: __DEV__,
   platform: Platform.OS,
   metroHost: Constants.expoConfig?.hostUri,

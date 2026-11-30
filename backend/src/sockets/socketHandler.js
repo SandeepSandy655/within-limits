@@ -49,6 +49,9 @@ async function sendLatestPeerLocations(socket, deviceId) {
 
     socket.emit("device-location", {
       deviceId: peer.deviceId,
+      status: peer.status,
+      backgroundTracking: peer.backgroundTracking,
+      separationPrediction: peer.separationPrediction,
       longitude: coordinates[0],
       latitude: coordinates[1],
       accuracy: peer.accuracy,
@@ -126,8 +129,7 @@ async function handleDeviceLocation(io, socket, data = {}) {
   lastLocationUpdateByDevice.set(deviceId, now);
 
   try {
-    const updated = await deviceService.updateDeviceLocation(deviceId, latitude, longitude, accuracy);
-    await deviceService.saveLocationHistory(deviceId, latitude, longitude, accuracy, speed, heading);
+    const updated = await deviceService.updateDeviceLocation(deviceId, latitude, longitude, accuracy, data.timestamp, speed, heading);
 
     const peers = await deviceService.getConnectedDevices(deviceId);
     const payload = {
@@ -138,19 +140,20 @@ async function handleDeviceLocation(io, socket, data = {}) {
       speed: Number.isFinite(speed) ? speed : null,
       heading: Number.isFinite(heading) ? heading : null,
       timestamp: updated.locationUpdatedAt,
+      backgroundTracking: updated.backgroundTracking,
+      status: updated.status,
     };
 
     for (const peer of peers) {
       const peerSocketId = getDeviceSocket(peer.deviceId);
-      const range = { rangeState: peer.rangeState, rangeMeters: peer.rangeMeters, distanceMeters: peer.distanceMeters };
+      const range = { rangeState: peer.rangeState, rangeMeters: peer.rangeMeters, distanceMeters: peer.distanceMeters, separationPrediction: peer.separationPrediction };
+      // A peer's missing GPS must never suppress the sender's shared position.
+      if (peerSocketId) io.to(peerSocketId).emit("device-location", { ...payload, ...range });
       if (peer.location) {
-        if (peerSocketId) io.to(peerSocketId).emit("device-location", { ...payload, ...range });
-        // Moving the host back in range must also restore members on the host's map.
         socket.emit("device-location", { deviceId: peer.deviceId, longitude: peer.location.coordinates[0],
           latitude: peer.location.coordinates[1], accuracy: peer.accuracy, timestamp: peer.locationUpdatedAt,
-          speed: null, heading: null, ...range });
+          speed: null, heading: null, status: peer.status, backgroundTracking: peer.backgroundTracking, ...range });
       } else {
-        if (peerSocketId) io.to(peerSocketId).emit("device-location-unavailable", { deviceId, ...range });
         socket.emit("device-location-unavailable", { deviceId: peer.deviceId, ...range });
       }
     }
@@ -189,7 +192,7 @@ async function handleConnectionDecision(socket, data = {}, decision) {
     const action = decision === "accepted"
       ? connectionService.acceptConnection
       : connectionService.rejectConnection;
-    const connection = await action(data.connectionId, socket.deviceId, data.rangeMeters);
+    const connection = await action(data.connectionId, socket.deviceId);
 
     if (decision === "accepted") notifyConnectionAccepted(connection);
     else notifyConnectionRejected(connection);
